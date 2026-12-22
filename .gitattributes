@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# LF in every checkout, whatever core.autocrlf says, as in hadal.
+* text=auto eol=lf
+*.png binary

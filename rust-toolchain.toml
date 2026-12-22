@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Pins the Rust toolchain for local builds. Same version as hadal;
+# bump it when hadal does.
+
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
