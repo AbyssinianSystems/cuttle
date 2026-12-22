@@ -4,7 +4,7 @@ Cuttle is the raster editor of [Hadal](https://github.com/AbyssinianSystems/hada
 
 ## Status
 
-Pre-alpha: there is no app yet. Work starts with an engine spike.
+Pre-alpha: there is no app yet. The engine spike is done: see [`docs/engine-spike.md`](docs/engine-spike.md).
 
 ## Licence
 

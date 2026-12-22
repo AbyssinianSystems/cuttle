@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Downloads and builds babl, GEGL and libmypaint for the engine spike, with every optional
+# dependency named on or off (hadal ADR-042). Usage: build-engines WORK_DIR
+# Installs into WORK_DIR/prefix. Needs meson, ninja, pkg-config, gettext, intltool and the
+# development files of glib, json-glib, json-c, libpng, libjpeg and lcms2.
+set -euo pipefail
+
+mkdir -p "${1:?usage: build-engines WORK_DIR}"
+work=$(cd "$1" && pwd)
+prefix="$work/prefix"
+mkdir -p "$work/dl" "$work/src"
+
+BABL=0.1.128   BABL_SHA=e676507b421d414d49db8627415dc1eadbd787536baa7d6fe94a1f1971cbe73e
+GEGL=0.4.72    GEGL_SHA=ccbb8cdd1db56ecd4ece5dbabae0118ab2c46b5b3439c94f3cec467798ce956d
+MYPAINT=1.6.1  MYPAINT_SHA=741754f293f6b7668f941506da07cd7725629a793108bb31633fb6c3eae5315f
+
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+
+fetch() { # url sha
+  local file="$work/dl/${1##*/}"
+  [ -f "$file" ] || curl -sSfL -o "$file" "$1"
+  [ "$(sha256 "$file")" = "$2" ] || { echo "checksum mismatch: $file" >&2; exit 1; }
+  # The Lua samples are unused, and hold links that MSYS2 cannot create.
+  tar -xf "$file" -C "$work/src" --exclude="*/bin/lua/*.lua"
+}
+
+fetch "https://download.gimp.org/pub/babl/0.1/babl-$BABL.tar.xz" "$BABL_SHA"
+fetch "https://download.gimp.org/pub/gegl/0.4/gegl-$GEGL.tar.xz" "$GEGL_SHA"
+fetch "https://github.com/mypaint/libmypaint/releases/download/v$MYPAINT/libmypaint-$MYPAINT.tar.xz" "$MYPAINT_SHA"
+
+export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+common=(--prefix "$prefix" --libdir lib --buildtype release --wrap-mode nodownload)
+
+meson_build() { # name version options...
+  local name=$1 src="$work/src/$1-$2"; shift 2
+  [ -f "$work/build-$name/build.ninja" ] || meson setup "$work/build-$name" "$src" "${common[@]}" "$@"
+  ninja -C "$work/build-$name" install
+}
+
+meson_build babl "$BABL" \
+  -Dwith-lcms=enabled -Denable-gir=false -Denable-vapi=false -Dgi-docgen=disabled -Dwith-docs=false
+
+# On: lcms (ICC profiles). Off: OpenMP (the adapter runs its own threads), every file loader and saver
+# that can be switched off (the image codec port owns files), text, video, screen output, GEGL's own
+# scripting, and Poppler (GPL-2.0-only or GPL-3.0-only).
+off=(gdk-pixbuf gexiv2 graphviz jasper lensfun libav libraw librsvg libspiro libtiff libv4l libv4l2
+  lua mrg maxflow openexr cairo pango pangocairo poppler pygobject sdl1 sdl2 sdl3 umfpack webp
+  gi-docgen vapigen)
+off=("${off[@]/#/-D}"); off=("${off[@]/%/=disabled}")
+meson_build gegl "$GEGL" -Dlcms=enabled -Dopenmp=disabled \
+  -Dintrospection=false -Ddocs=false -Dgtk-doc=false -Dworkshop=false "${off[@]}"
+
+# Autotools only. No GEGL glue: the spike paints into its own tiles.
+if [ ! -f "$prefix/lib/pkgconfig/libmypaint.pc" ]; then
+  mkdir -p "$work/build-mypaint" && cd "$work/build-mypaint"
+  "$work/src/libmypaint-$MYPAINT/configure" --prefix "$prefix" --disable-introspection --with-glib --disable-gegl \
+    --disable-openmp --disable-static --disable-docs --disable-i18n CFLAGS="-O3"
+  make -j4 && make install
+fi

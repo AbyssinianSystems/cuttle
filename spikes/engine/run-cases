@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Runs the spike's cases and prints Markdown. Usage: run-cases WORK_DIR [CASE...]
+# WORK_DIR is the one given to build-engines. With no case named, runs all but `shared-graph`,
+# which crashes on purpose.
+set -euo pipefail
+
+export ENGINES="${1:?usage: run-cases WORK_DIR [CASE...]}"
+shift
+[ $# -gt 0 ] || set -- start blend curves profile seams own-graphs bad-input native brush scale render
+cd "$(dirname "$0")"
+# Windows finds the engine DLLs through PATH.
+command -v cygpath >/dev/null && PATH="$(cygpath "$ENGINES")/prefix/bin:$PATH"
+export PATH
+# Load operations only from this build, never from the user's data folder.
+export GEGL_PATH="$ENGINES/prefix/lib/gegl-0.4"
+cargo build --locked >&2
+target=${CARGO_TARGET_DIR:-target}
+for case in "$@"; do
+  printf '\n## %s\n\n' "$case"
+  "$target/debug/engine-spike" "$case"
+done
