@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+version = 1
+
+# Documentation.
+[[annotations]]
+path = ["**/*.md"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Abyssinian Systems"
+SPDX-License-Identifier = "CC-BY-SA-4.0"
+
+# Files that cannot carry a comment header.
+[[annotations]]
+path = ["**/Cargo.lock"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Abyssinian Systems"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# Licence text for GitHub licence detection; a copy of LICENSES/GPL-3.0-or-later.txt.
+[[annotations]]
+path = ["COPYING"]
+SPDX-FileCopyrightText = "2007 Free Software Foundation, Inc. <https://fsf.org/>"
+SPDX-License-Identifier = "GPL-3.0-or-later"
