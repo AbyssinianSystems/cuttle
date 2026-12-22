@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Builds GEGL, babl and libmypaint from source on all three systems and runs the spike's cases.
+# Only when the spike changes: the runs are long, and macOS minutes cost ten times Linux ones.
+
+name: engine-spike
+
+on:
+  pull_request:
+    paths: ["spikes/engine/**", ".github/workflows/engine-spike.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unix:
+    name: engines (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build gettext intltool libclang-dev \
+            libglib2.0-dev libjson-glib-dev libjson-c-dev liblcms2-dev libpng-dev libjpeg-dev
+      - name: Build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install meson pkgconf gettext intltool json-glib json-c little-cms2 libpng jpeg-turbo
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+      - name: Build the engines
+        run: spikes/engine/build-engines "$RUNNER_TEMP/engines"
+      - name: Run the cases
+        run: spikes/engine/run-cases "$RUNNER_TEMP/engines" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: engines (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        # The runner's own MSYS2, UCRT64 environment.
+        shell: C:\msys64\usr\bin\bash.exe -leo pipefail {0}
+    env:
+      MSYSTEM: UCRT64
+      CHERE_INVOKING: "1"
+      # Not the runner's own LLVM, which targets MSVC.
+      LIBCLANG_PATH: C:\msys64\ucrt64\bin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build dependencies
+        run: |
+          p=mingw-w64-ucrt-x86_64
+          pacman -Sy --noconfirm --needed make tar xz intltool $p-gcc $p-meson $p-ninja $p-pkgconf $p-gettext-tools \
+            $p-json-glib $p-json-c $p-lcms2 $p-libpng $p-libjpeg-turbo $p-clang $p-rust
+      - name: Build the engines
+        run: spikes/engine/build-engines "$(cygpath -m "$RUNNER_TEMP")/engines"
+      - name: Run the cases
+        run: spikes/engine/run-cases "$(cygpath -m "$RUNNER_TEMP")/engines" | tee -a "$(cygpath "$GITHUB_STEP_SUMMARY")"
