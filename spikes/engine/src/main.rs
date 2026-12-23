@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Abyssinian Systems
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Engine spike for cuttle#2. `engine-spike CASE`, one case per process so that memory and crashes
+//! Engine spike for issue #2. `engine-spike CASE`, one case per process so that memory and crashes
 //! stay apart. Prints Markdown. See README.md for what each case answers.
 
 mod brush;

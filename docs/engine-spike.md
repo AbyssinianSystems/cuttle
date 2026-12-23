@@ -4,7 +4,7 @@ Issue #2. Run on 2026-12-22 with GEGL 0.4.72, babl 0.1.128 and libmypaint 1.6.1,
 
 ## Verdict
 
-GEGL, babl and libmypaint can carry Cuttle 0.1 on Linux and Windows, on the conditions below. All three can be called from Rust. macOS is untested.
+GEGL, babl and libmypaint can carry Tyrian 0.1 on Linux and Windows, on the conditions below. All three can be called from Rust. macOS is untested.
 
 They were not picked. On 2026-12-22 Rihoj chose our own Rust engine for layers, filters and brushes (hadal ADR-047), with no code from these three. This report stays as the evidence, and the builds make reference images for tests. The comparison behind the choice:
 
