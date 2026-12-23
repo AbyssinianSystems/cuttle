@@ -1,6 +1,6 @@
-# Cuttle
+# Tyrian
 
-Cuttle is the raster editor of [Hadal](https://github.com/AbyssinianSystems/hadal), a suite of native creative apps. It is meant to replace Photoshop and Fresco. Cuttle is a working name until its name check passes.
+Tyrian is the raster editor of [Hadal](https://github.com/AbyssinianSystems/hadal), a suite of native creative apps. It is meant to replace Photoshop and Fresco.
 
 ## Status
 
