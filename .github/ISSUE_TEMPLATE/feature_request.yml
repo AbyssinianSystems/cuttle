@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Feature or change request
+description: Propose new behaviour
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do and cannot.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Hadal's rules apply (see CLAUDE.md): every user action is a typed command, and engines sit behind ports.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

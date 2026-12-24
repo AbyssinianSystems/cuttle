@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Conventional pull request titles and branch names. A pull request is squash merged, so its title
+# becomes the commit. The job's name is a required check: renaming it blocks merges.
+# Separate from ci.yml so that editing a title reruns this check and not the other jobs.
+
+name: conventions
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conventions-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  conventions:
+    name: conventional commits and branch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash scripts/check-conventions --self-test
+      # Titles and branch names are untrusted text: pass them through the environment only.
+      - name: Check the PR title and branch name
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: bash scripts/check-conventions --title "$TITLE" --branch "$BRANCH"

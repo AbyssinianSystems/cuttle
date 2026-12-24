@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Checks that a pull request title is a Conventional Commits header (conventionalcommits.org) and that a
+# branch name follows Conventional Branch 1.1.0 (conventionalbranch.org). Commit messages are not
+# checked: a squash merge replaces them with the title. Same rules as hadal's scripts/check-conventions,
+# without its release-branch base rule: this repo has no release branch.
+# Usage: scripts/check-conventions [--branch NAME] [--title TEXT] [--self-test]
+set -euo pipefail
+
+types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+header_re="^($types)(\([^()]+\))?!?: [^ ].*$"
+branch_types='feature|feat|bugfix|fix|hotfix|release|chore|ai|claude|codex|copilot|cursor'
+branch_re="^($branch_types)/[a-z0-9]+([.-][a-z0-9]+)*$"
+failed=0
+
+header_ok() { [[ "$1" =~ $header_re ]]; }
+# Dependabot names its own branches and cannot be told to follow the spec.
+branch_ok() { [[ "$1" == main || "$1" == dependabot/* || "$1" =~ $branch_re ]]; }
+
+check_header() {
+  header_ok "$1" && return
+  echo "PR title is not a conventional commit header: $1" >&2
+  echo "  want: type(scope): description, with type one of ${types//|/, }" >&2
+  failed=1
+}
+
+check_branch() {
+  branch_ok "$1" && return
+  echo "branch name is not a conventional branch: $1" >&2
+  echo "  want: type/description, with type one of ${branch_types//|/, }" >&2
+  echo "  description: lowercase letters and digits, separated by single hyphens or dots" >&2
+  failed=1
+}
+
+self_test() {
+  local s
+  for s in 'feat: x' 'fix(core): x' 'feat(api)!: x' 'chore!: x' 'chore(deps): Bump a from 1 to 2'; do
+    header_ok "$s" || { echo "self-test: refused header: $s" >&2; failed=1; }
+  done
+  for s in 'x' 'feat x' 'feat:x' 'feat:  x' 'feat: ' 'Feat: x' 'feature: x' 'feat(): x' 'fixup! feat: x' 'Revert "feat: x"'; do
+    ! header_ok "$s" || { echo "self-test: accepted header: $s" >&2; failed=1; }
+  done
+  for s in main feat/a feature/issue-12-new-panel claude/project-thread-kw8ikp dependabot/github_actions/a-1; do
+    branch_ok "$s" || { echo "self-test: refused branch: $s" >&2; failed=1; }
+  done
+  for s in panel docs/a feat/ feat/A feat/a_b feat/a--b feat/-a feat/a- feat/a.-b feat/a/b; do
+    ! branch_ok "$s" || { echo "self-test: accepted branch: $s" >&2; failed=1; }
+  done
+}
+
+[ $# -gt 0 ] || { echo "nothing to check; see the usage in $0" >&2; exit 2; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --self-test) self_test; shift; continue ;;
+    --branch | --title) [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; } ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+  case "$1" in
+    --branch) check_branch "$2" ;;
+    --title) check_header "$2" ;;
+  esac
+  shift 2
+done
+exit "$failed"
