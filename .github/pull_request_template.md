@@ -3,14 +3,22 @@ SPDX-FileCopyrightText: 2026 Abyssinian Systems
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
-Issue: #
+Part of #
 
-## What changed
+## Why
+
+## What
+
+## Acceptance criteria
+
+- [ ]
+
+## How to test
+
+## Not tested
 
 ## Checklist
 
-- [ ] Issue linked above, and `Closes #N` in a commit message
-- [ ] Every commit stands alone with a conventional message; fixups folded in
-- [ ] Tests added or changed (or why none)
-- [ ] ADR written if a decision changed (otherwise say "settles nothing new")
-- [ ] New files carry SPDX information; `reuse lint` passes
+- [ ] The title is a conventional commit, written for users
+- [ ] ADR if undoing the decision would be expensive (otherwise say "settles nothing new")
+- [ ] New files carry SPDX headers; `reuse lint` passes

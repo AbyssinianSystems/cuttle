@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Weekly update PRs for pinned GitHub Actions (SHA plus version comment). This repo has no release
+# branch, so they go to main. Add a cargo entry when the library crate lands.
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore(ci)
+    groups:
+      actions:
+        patterns: ["*"]
