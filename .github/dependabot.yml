@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Weekly update PRs for pinned GitHub Actions (SHA plus version comment). This repo has no release
-# branch, so they go to main. Add a cargo entry when the library crate lands.
+# branch, so they go to main. No cargo entry: Cargo.lock follows hadal's, whose own updates count.
 
 version: 2
 updates:

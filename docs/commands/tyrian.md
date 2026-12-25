@@ -1,0 +1,14 @@
+# Command set `tyrian`
+
+Versions of Tyrian's commands, newest first. A bump is a planned change: hadal ADR-007, "Bumping a version", says what counts as one, and its pull request adds a line here with the class (additive, behaviour-change or breaking) and what the upgrade step does. `hadal commands` lists the commands with their parameters.
+
+| Version | Class | Change |
+| --- | --- | --- |
+| 1 | | The first version. It can still change until hadal links Tyrian. |
+
+What holds for all of them:
+
+- A layer is named by its id. The opened image is 1, and each new layer gets the next number. Undoing an addition gives its number back, so a recipe names the right layers.
+- `above` says which layer another goes on top of: an id, 0 for the bottom or -1 for the top.
+- Colours are sRGB. In a linear-light document they are converted. In one with another colour profile the numbers are used as they are, which is a little off.
+- An edit the engine could not take, such as clipping the lowest layer, is refused and changes nothing.

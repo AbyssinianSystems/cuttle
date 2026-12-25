@@ -1,0 +1,445 @@
+// SPDX-FileCopyrightText: 2026 Abyssinian Systems
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The engine behind the raster port: keeps it in step with the documents' layers.
+//!
+//! The documents own the truth. After every command the shell calls [`RasterEngine::sync`], which
+//! sends the difference between the layers a document has and those the engine was last given, and
+//! renders the tiles the engine says can have changed. So undo, redo and recipes need no engine code
+//! of their own. [`RasterClient`] repairs what a restart of the adapter loses.
+//!
+//! Calls block, but the shell runs this on its own worker thread (hadal ADR-012).
+
+use crate::layers::{BACKGROUND, Layers};
+use abyss_hadal_core::{Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, PortEngine, Pyramid};
+use abyss_hadal_port_image::{Colour, Depth as FileDepth};
+use abyss_hadal_port_image_host::{ImageData, ImageHost};
+use abyss_hadal_port_raster::{
+    ColorSpace, Content, Depth, DocSpec, Graph, GraphDelta, LayerId, Plane, RasterClient, RasterDoc, RasterPort, TILE, tile_grid,
+    tiles_under,
+};
+use colour_convert::ToSrgb;
+use cpu_pool::{Pool, Priority};
+use gpu_canvas::TILE_BYTES;
+use port_harness::PortDescriptor;
+use port_harness::manifest::LoadedManifest;
+use port_harness::runtime::SharedRuntime;
+use port_harness::supervisor::{AdapterState, Launch};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+// Tiles pass from the file to the engine to the canvas whole.
+const _: () = assert!(TILE == gpu_canvas::TILE && TILE == abyss_hadal_port_image::TILE);
+
+/// Tiles rendered before they are converted for the canvas, so that a large document is not held
+/// twice at its full depth.
+const WAVE: usize = 64;
+
+/// How to start the raster adapter.
+#[derive(Clone)]
+pub enum EngineLaunch {
+    /// No engine, and why: opening a file fails with that reason.
+    Off(String),
+    /// Out of process, from this manifest (the binary sits next to it).
+    Manifest(PathBuf),
+    /// Any launch, built fresh on each start. Tests use the in-process adapter here.
+    Custom(Arc<dyn Fn() -> Launch<RasterPort> + Send + Sync>),
+}
+
+impl std::fmt::Debug for EngineLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineLaunch::Off(why) => write!(f, "Off({why})"),
+            EngineLaunch::Manifest(p) => write!(f, "Manifest({})", p.display()),
+            EngineLaunch::Custom(_) => write!(f, "Custom"),
+        }
+    }
+}
+
+struct Running {
+    rt: SharedRuntime,
+    client: RasterClient,
+}
+
+struct Held {
+    /// The file's pixels, shared with the engine's copy. Kept for when the background comes back
+    /// after it was deleted, and for a new adapter.
+    background: Vec<Arc<[u8]>>,
+    spec: DocSpec,
+    to_srgb: ToSrgb,
+    /// `None` until the running adapter has the document.
+    doc: Option<RasterDoc>,
+    /// Canvas tiles to render again.
+    stale: BTreeSet<(u32, u32)>,
+    /// What the canvas shows. The shell gets snapshots, which share the tiles.
+    pixels: Option<Pyramid>,
+}
+
+/// The raster port's [`PortEngine`]. It stays here while Tyrian is the only app on that port (hadal
+/// ADR-005).
+pub struct RasterEngine {
+    launch: EngineLaunch,
+    images: Arc<ImageHost>,
+    running: Option<Running>,
+    docs: BTreeMap<DocId, Held>,
+    /// Restarts by adapters this engine has already replaced.
+    restarts_before: u32,
+    /// Why the adapter last went down for good or could not start.
+    last_loss: Option<String>,
+    /// The user's device setting, and whether the running adapter has been told.
+    device: DeviceChoice,
+    device_set: bool,
+}
+
+impl RasterEngine {
+    pub fn new(launch: EngineLaunch, images: Arc<ImageHost>) -> RasterEngine {
+        RasterEngine {
+            launch,
+            images,
+            running: None,
+            docs: BTreeMap::new(),
+            restarts_before: 0,
+            last_loss: None,
+            device: DeviceChoice::CPU,
+            device_set: false,
+        }
+    }
+
+    fn running(&mut self) -> Result<&Running, String> {
+        if self.running.is_none() {
+            let started = self.start().inspect_err(|why| self.last_loss = Some(why.clone()))?;
+            self.running = Some(started);
+            self.device_set = false;
+        }
+        let r = self.running.as_ref().expect("just set");
+        if !self.device_set {
+            block(&r.rt, r.client.follow_device(&self.device)).map_err(failed)?;
+            self.device_set = true;
+        }
+        Ok(r)
+    }
+
+    fn start(&self) -> Result<Running, String> {
+        let launch = match &self.launch {
+            EngineLaunch::Off(why) => return Err(format!("no raster engine: {why}")),
+            EngineLaunch::Manifest(p) => {
+                Launch::Process(Box::new(LoadedManifest::load(p).map_err(|e| format!("raster engine manifest: {e}"))?))
+            }
+            EngineLaunch::Custom(f) => f(),
+        };
+        let rt = SharedRuntime::get().map_err(|e| format!("engine runtime: {e}"))?;
+        let client = block(&rt, RasterClient::start(launch)).map_err(failed)?;
+        Ok(Running { rt, client })
+    }
+
+    /// Lets go of an adapter whose supervisor has given up, so the next use starts a new one with a
+    /// fresh restart budget. The new one gets every document again.
+    fn drop_if_ended(&mut self) {
+        let Some(why) = self.running.as_ref().and_then(ended) else { return };
+        let r = self.running.take().expect("checked above");
+        tracing::warn!(port = RasterPort::NAME, documents = self.docs.len(), "replacing the raster adapter: {why}");
+        self.restarts_before += r.client.client.restarts();
+        self.last_loss = Some(why);
+        for held in self.docs.values_mut() {
+            held.doc = None;
+        }
+    }
+
+    /// Reads a document's file. The engine gets it with the first [`RasterEngine::update`].
+    fn read(&self, source: &Path) -> Result<Held, String> {
+        let ImageData { info, tiles, colour, to_srgb, notice } = self.images.read(source)?;
+        if let Some(notice) = notice {
+            tracing::warn!("{}: {notice}", source.display());
+        }
+        let depth = match info.depth {
+            FileDepth::U8 => Depth::U8,
+            FileDepth::U16 => Depth::U16,
+            FileDepth::F32 => Depth::F32,
+        };
+        let spec = DocSpec { width: info.width, height: info.height, depth, color_space: color_space(colour, depth) };
+        Ok(Held { background: tiles, spec, to_srgb, doc: None, stale: BTreeSet::new(), pixels: None })
+    }
+
+    /// Brings the engine's copy of a document to `want`, and hands the canvas what changed.
+    fn update(&mut self, docs: &mut EngineDocs, id: DocId, want: &Layers) -> Result<(), String> {
+        self.running()?;
+        let Running { rt, client } = self.running.as_ref().expect("running");
+        let held = self.docs.get_mut(&id).expect("read before");
+        let graph = in_document_colours(want.graph(), &held.spec.color_space);
+        let size = (held.spec.width, held.spec.height);
+        let whole = [0, 0, size.0, size.1];
+        // Until the engine has answered, anything can have changed.
+        let settle = |stale: &mut BTreeSet<_>, changed: Result<Vec<_>, _>| match changed {
+            Ok(rects) => {
+                stale.extend(tiles_under(size, 0, &rects));
+                Ok(())
+            }
+            Err(e) => {
+                stale.extend(tiles_under(size, 0, &[whole]));
+                Err(failed(e))
+            }
+        };
+        if held.doc.is_none() {
+            let doc = block(rt, client.create(held.spec.clone(), Graph::default())).map_err(failed)?;
+            held.doc = Some(doc);
+            held.stale.extend(tiles_under(size, 0, &[whole]));
+        }
+        let doc = held.doc.as_mut().expect("just set");
+        let deltas = deltas(doc.graph(), &graph);
+        if !deltas.is_empty() {
+            settle(&mut held.stale, block(rt, client.apply(doc, deltas)))?;
+        }
+        if doc.graph().has_plane(BACKGROUND, Plane::Pixels) && doc.tiles(BACKGROUND, Plane::Pixels).is_none() {
+            let (cols, _) = tile_grid(size, 0);
+            let at = |i: usize| ((i as u32 % cols) as i32, (i as u32 / cols) as i32);
+            let tiles = held.background.iter().enumerate().map(|(i, t)| (at(i), Some(t.clone()))).collect();
+            settle(&mut held.stale, block(rt, client.write_tiles(doc, BACKGROUND, Plane::Pixels, tiles)))?;
+        }
+        if held.stale.is_empty() {
+            return Ok(());
+        }
+        let stale: Vec<_> = held.stale.iter().map(|&(x, y)| (y, x)).collect::<BTreeSet<_>>().into_iter().map(|(y, x)| (x, y)).collect();
+        let mut tiles = Vec::with_capacity(stale.len());
+        for wave in stale.chunks(WAVE) {
+            let rendered = block(rt, client.render(doc, 0, wave)).map_err(failed)?;
+            tiles.extend(for_canvas(&held.to_srgb, rendered));
+        }
+        held.stale.clear();
+        match &mut held.pixels {
+            Some(pixels) => {
+                pixels.replace_tiles(tiles);
+                docs.edit_pixels(id, pixels.snapshot());
+            }
+            // The first time every tile is stale, and they are in the pyramid's order.
+            None => {
+                let pixels = Pyramid::from_shared_tiles(size.0, size.1, tiles.into_iter().map(|(_, px)| px));
+                docs.set_pixels(id, pixels.snapshot());
+                held.pixels = Some(pixels);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PortEngine for RasterEngine {
+    fn port(&self) -> &'static str {
+        RasterPort::NAME
+    }
+
+    fn sync(&mut self, docs: &mut EngineDocs) -> Result<(), String> {
+        self.drop_if_ended();
+        if self.running.is_some() {
+            // Moves to a device chosen since.
+            self.running()?;
+        }
+        let gone: Vec<DocId> = self.docs.keys().copied().filter(|id| docs.get(*id).is_none()).collect();
+        for id in gone {
+            let held = self.docs.remove(&id).expect("listed");
+            if let (Some(r), Some(doc)) = (&self.running, held.doc)
+                && let Err(e) = block(&r.rt, r.client.close(doc))
+            {
+                // The adapter may keep the document; nothing else will retry.
+                tracing::warn!(doc = id.0, "the raster engine could not close a document: {e}");
+            }
+        }
+        let wanted: Vec<(DocId, PathBuf, Layers)> =
+            docs.iter().filter_map(|d| Some((d.id(), d.source().into(), d.state_as::<Layers>()?.clone()))).collect();
+        // One document's trouble does not hold up the others.
+        let mut first = Ok(());
+        for (id, source, layers) in wanted {
+            let new = !self.docs.contains_key(&id);
+            let done = if new { self.read(&source).map(|held| drop(self.docs.insert(id, held))) } else { Ok(()) };
+            let done = done.and_then(|()| self.update(docs, id, &layers));
+            if let Err(e) = done {
+                // Never shown: a file that cannot be opened does not stay open.
+                if self.docs.get(&id).is_none_or(|held| held.pixels.is_none()) {
+                    self.docs.remove(&id);
+                    docs.refuse(id);
+                }
+                first = first.and(Err(format!("{}: {e}", source.display())));
+            }
+        }
+        first
+    }
+
+    fn export(&mut self, _doc: DocId, _path: &Path) -> Result<u64, String> {
+        Err("Tyrian cannot export yet".into())
+    }
+
+    fn version(&mut self) -> Result<String, String> {
+        self.drop_if_ended();
+        self.running()?;
+        self.health().version.ok_or_else(|| "the raster adapter gave no version".into())
+    }
+
+    fn has_devices(&self) -> bool {
+        true
+    }
+
+    fn set_device(&mut self, choice: &DeviceChoice) {
+        (self.device, self.device_set) = (choice.clone(), false);
+    }
+
+    fn devices(&mut self) -> Result<Vec<Device>, String> {
+        self.drop_if_ended();
+        let r = self.running()?;
+        block(&r.rt, r.client.devices()).map_err(failed)
+    }
+
+    fn health(&self) -> EngineHealth {
+        let Some(r) = &self.running else {
+            let state = if self.last_loss.is_some() { EngineState::Down } else { EngineState::NotStarted };
+            return EngineHealth { state, restarts: self.restarts_before, last_loss: self.last_loss.clone(), ..EngineHealth::default() };
+        };
+        let c = &r.client.client;
+        let ended = ended(r);
+        EngineHealth {
+            state: if ended.is_some() { EngineState::Down } else { EngineState::Up },
+            pid: c.pid(),
+            restarts: self.restarts_before + c.restarts(),
+            last_loss: ended.or_else(|| self.last_loss.clone()),
+            version: c.hello().map(|h| format!("{} {} (engine {} {})", h.adapter, h.adapter_version, h.engine, h.engine_version)),
+            device: r.client.device(),
+        }
+    }
+}
+
+impl Drop for RasterEngine {
+    fn drop(&mut self) {
+        if let Some(r) = self.running.take() {
+            block(&r.rt, r.client.client.shutdown(Duration::from_secs(1)));
+        }
+    }
+}
+
+fn failed(e: impl std::fmt::Display) -> String {
+    format!("raster engine: {e}")
+}
+
+/// Why the adapter is gone for good, if it is.
+fn ended(r: &Running) -> Option<String> {
+    let c = &r.client.client;
+    let stopped = matches!(*c.state().borrow(), AdapterState::Unavailable | AdapterState::Stopped);
+    c.ended().or_else(|| stopped.then(|| "raster adapter stopped".to_string()))
+}
+
+/// `colour` is the one description the image host found usable, or none.
+fn color_space(colour: Colour, depth: Depth) -> ColorSpace {
+    match colour {
+        Colour { cicp: Some(cicp), .. } => ColorSpace::Cicp(cicp),
+        Colour { icc: Some(icc), .. } => ColorSpace::Icc(icc),
+        Colour { srgb_intent: Some(_), .. } => ColorSpace::Srgb,
+        Colour { gama: Some(gama), chrm, .. } => ColorSpace::Gamma { gama, chrm },
+        _ if depth == Depth::F32 => ColorSpace::LinearSrgb,
+        _ => ColorSpace::Srgb,
+    }
+}
+
+/// Fill colours as the document's own numbers. Only linear light is converted: in a document with
+/// another profile the sRGB numbers are used as they are, which is a little off.
+fn in_document_colours(mut graph: Graph, space: &ColorSpace) -> Graph {
+    if *space == ColorSpace::LinearSrgb {
+        for layer in &mut graph.layers {
+            if let Content::Fill([r, g, b, _]) = &mut layer.content {
+                for v in [r, g, b] {
+                    *v = if *v <= 0.04045 { *v / 12.92 } else { ((*v + 0.055) / 1.055).powf(2.4) };
+                }
+            }
+        }
+    }
+    graph
+}
+
+/// Edits that turn `have` into `want`. From the top down, so that a layer's place can be given by the
+/// one above it, which is already right.
+fn deltas(have: &Graph, want: &Graph) -> Vec<GraphDelta> {
+    let gone = have.layers.iter().filter(|l| want.layer(l.id).is_none());
+    let mut out: Vec<GraphDelta> = gone.map(|l| GraphDelta::Remove(l.id)).collect();
+    let mut order: Vec<LayerId> = have.layers.iter().map(|l| l.id).filter(|id| want.layer(*id).is_some()).collect();
+    let mut before = None;
+    for layer in want.layers.iter().rev() {
+        let at = order.iter().position(|id| *id == layer.id);
+        if at.is_some_and(|at| order.get(at + 1).copied() == before) {
+            if have.layer(layer.id) != Some(layer) {
+                out.push(GraphDelta::Set(layer.clone()));
+            }
+        } else {
+            at.map(|at| order.remove(at));
+            let to = before.map_or(order.len(), |b| order.iter().position(|id| *id == b).expect("placed before"));
+            order.insert(to, layer.id);
+            out.push(GraphDelta::Place { layer: layer.clone(), before });
+        }
+        before = Some(layer.id);
+    }
+    out
+}
+
+type CanvasTile = ((u32, u32), Arc<[u8]>);
+
+fn for_canvas(to_srgb: &ToSrgb, tiles: Vec<CanvasTile>) -> Vec<CanvasTile> {
+    let out: Vec<OnceLock<CanvasTile>> = tiles.iter().map(|_| OnceLock::new()).collect();
+    Pool::shared().for_each(Priority::Normal, tiles.into_iter().zip(&out), |((at, tile), out)| {
+        let mut px = vec![0; TILE_BYTES];
+        to_srgb.convert(&tile, &mut px);
+        let _ = out.set((at, px.into()));
+    });
+    out.into_iter().map(|t| t.into_inner().expect("every tile was converted")).collect()
+}
+
+/// Runs `fut` to completion on `rt`, also when the caller is itself inside a tokio runtime (where
+/// `block_on` would panic): then it runs on a scoped helper thread.
+fn block<F: Future + Send>(rt: &SharedRuntime, fut: F) -> F::Output
+where
+    F::Output: Send,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| s.spawn(|| rt.block_on(fut)).join().expect("engine call panicked"))
+    } else {
+        rt.block_on(fut)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abyss_hadal_port_raster::Layer;
+
+    fn graph(layers: &[(u64, f32)]) -> Graph {
+        let layer = |&(id, opacity): &(u64, f32)| Layer { opacity, ..Layer::new(LayerId(id), Content::pixels([0, 0])) };
+        Graph { layers: layers.iter().map(layer).collect() }
+    }
+
+    #[test]
+    fn deltas_reach_every_order_and_send_no_more_than_needed() {
+        let have = graph(&[(1, 1.0), (2, 1.0), (3, 1.0)]);
+        let cases: [(&[(u64, f32)], usize); 8] = [
+            (&[(1, 1.0), (2, 1.0), (3, 1.0)], 0),
+            (&[(1, 1.0), (2, 0.5), (3, 1.0)], 1),
+            (&[(1, 1.0), (3, 1.0)], 1),
+            (&[(2, 1.0), (3, 1.0), (1, 1.0)], 1),
+            (&[(1, 1.0), (4, 1.0), (2, 1.0), (3, 1.0)], 1),
+            (&[(3, 1.0), (2, 1.0), (1, 1.0)], 2),
+            (&[(5, 1.0), (3, 0.2), (4, 1.0), (1, 1.0)], 5),
+            (&[], 3),
+        ];
+        for (want, most) in cases {
+            let want = graph(want);
+            let deltas = deltas(&have, &want);
+            assert_eq!(have.applied(&deltas).unwrap(), want);
+            assert!(deltas.len() <= most, "{deltas:?}");
+        }
+    }
+
+    #[test]
+    fn fills_are_converted_for_linear_light_only() {
+        let fill = |v| Graph { layers: vec![Layer::new(LayerId(1), Content::Fill([v, 0.0, 1.0, 0.5]))] };
+        let red = |g: Graph| match g.layers[0].content {
+            Content::Fill([r, 0.0, b, 0.5]) if (b - 1.0).abs() < 1e-6 => r,
+            ref other => panic!("{other:?}"),
+        };
+        assert!((red(in_document_colours(fill(0.5), &ColorSpace::LinearSrgb)) - 0.21404).abs() < 1e-4);
+        assert_eq!(red(in_document_colours(fill(0.5), &ColorSpace::Srgb)), 0.5);
+    }
+}
