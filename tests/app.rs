@@ -11,7 +11,7 @@ use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat,
 use abyss_hadal_port_image_host::ImageHost;
 use abyss_hadal_port_raster::{BlendMode, ColorSpace, Depth, DocSpec, LayerId, Plane, RasterPort, Reply, Request, TILE};
 use abyss_hadal_port_raster_conformance::reference::{Tiles, composite, unpremultiply};
-use abyss_hadal_tyrian::{BACKGROUND, EngineLaunch, Layers, Tyrian};
+use abyss_hadal_tyrian::{BACKGROUND, EngineLaunch, Layers, Tyrian, blend_modes};
 use port_harness::adapter::{Handler, RequestCtx};
 use port_harness::supervisor::Launch;
 use port_harness::{Hello, PortError};
@@ -122,6 +122,11 @@ fn ids(s: &Shell) -> Vec<u64> {
     layers(s).entries().iter().map(|e| e.layer.id.0).collect()
 }
 
+/// Top to bottom: each layer's id and how many groups it is in.
+fn rows(s: &Shell) -> Vec<(u64, usize)> {
+    layers(s).rows().iter().map(|r| (r.entry.layer.id.0, r.depth)).collect()
+}
+
 fn shown(s: &Shell) -> Vec<[u8; 4]> {
     let image = s.active_doc().unwrap().image().expect("pixels");
     assert_eq!(image.size(), [f64::from(W), f64::from(H)]);
@@ -159,7 +164,7 @@ fn compare(s: &Shell, what: &str, got: &[[f64; 4]], max: f64) {
     }
 }
 
-/// One of every command. Ends with layers 3, 1, 5, 2, bottom to top.
+/// One of every edit. Ends with layer 3, group 6 with 7, 1 and 5 in it, and layer 2, bottom to top.
 fn edits() -> Vec<Invocation> {
     let (l, above, int) = ("layer", "above", Value::Int);
     vec![
@@ -175,6 +180,15 @@ fn edits() -> Vec<Invocation> {
         cmd("tyrian.rename_layer", &[(l, int(5)), ("name", text("Tint"))]),
         cmd("tyrian.set_layer_visible", &[(l, int(4)), ("visible", Value::Bool(false))]),
         cmd("tyrian.remove_layer", &[(l, int(4))]),
+        cmd("tyrian.add_group", &[(above, int(0))]),
+        cmd("tyrian.move_layer", &[(l, int(1)), ("group", int(6))]),
+        cmd("tyrian.move_layer", &[(l, int(5)), (above, int(1))]),
+        cmd("tyrian.move_layer", &[(l, int(3)), (above, int(0))]),
+        cmd("tyrian.add_fill_layer", &[("color", text("#C04020")), (above, int(0)), ("group", int(6))]),
+        cmd("tyrian.set_layer_blend", &[(l, int(1)), ("mode", text("multiply"))]),
+        cmd("tyrian.set_layer_opacity", &[(l, int(6)), ("opacity", Value::Float(0.7))]),
+        cmd("tyrian.set_layer_blend", &[(l, int(6)), ("mode", text("screen"))]),
+        cmd("tyrian.set_layer_blend", &[(l, int(6)), ("mode", text("pass-through"))]),
     ]
 }
 
@@ -191,7 +205,7 @@ fn every_edit_shows_what_the_reference_shows_and_undoes() {
         check(&s, &edit.id);
         states.push((layers(&s).clone(), shown(&s)));
     }
-    assert_eq!(ids(&s), [3, 1, 5, 2]);
+    assert_eq!(rows(&s), [(2, 0), (6, 0), (5, 1), (1, 1), (7, 1), (3, 0)]);
     assert_eq!(layers(&s).entry(5).unwrap().name, "Tint");
     let end = states.len() - 1;
     for (n, (state, pixels)) in states.iter().enumerate().rev().skip(1) {
@@ -202,6 +216,48 @@ fn every_edit_shows_what_the_reference_shows_and_undoes() {
         run(&mut s, "history.redo", &[]);
         assert!(layers(&s) == state && shown(&s) == *pixels, "redo to {n} of {end}");
     }
+}
+
+#[test]
+fn a_deleted_group_comes_back_with_its_pixels() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    for edit in edits() {
+        s.run(&edit).unwrap();
+    }
+    let before = shown(&s);
+    run(&mut s, "tyrian.set_layer_visible", &[("layer", Value::Int(6)), ("visible", Value::Bool(false))]);
+    let hidden = shown(&s);
+    run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(6))]);
+    assert_eq!(rows(&s), [(2, 0), (3, 0)]);
+    check(&s, "without the group");
+    assert!(shown(&s) == hidden);
+    run(&mut s, "history.undo", &[]);
+    run(&mut s, "history.undo", &[]);
+    check(&s, "with the group again");
+    assert!(shown(&s) == before);
+}
+
+#[test]
+fn selecting_a_layer_is_not_an_edit() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, watch) = shell();
+    open(&mut s, &picture(d.path()));
+    let selected = |s: &Shell| layers(s).selected().map(|e| e.layer.id.0);
+    assert_eq!(selected(&s), Some(1));
+    run(&mut s, "tyrian.add_layer", &[]);
+    watch.take();
+    run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(1))]);
+    assert_eq!((selected(&s), s.history().0.len()), (Some(1), 1));
+    assert!(watch.take().is_empty(), "the engine has nothing to do");
+    let e = s.run(&cmd("tyrian.select_layer", &[("layer", Value::Int(9))])).unwrap_err().to_string();
+    assert!(e.contains("no layer 9"), "{e}");
+    assert_eq!(selected(&s), Some(1));
+    run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(1))]);
+    assert_eq!(selected(&s), Some(2));
+    run(&mut s, "history.undo", &[]);
+    assert_eq!(selected(&s), Some(1), "undo selects what was selected");
 }
 
 #[test]
@@ -339,6 +395,15 @@ fn every_blend_mode_has_a_name() {
         run(&mut s, "tyrian.set_layer_blend", &[("layer", Value::Int(2)), ("mode", text(name))]);
         assert_eq!(layers(&s).graph().layer(LayerId(2)).unwrap().blend, mode);
     }
+    // A group has one more, and only a group.
+    let pass = |layer| cmd("tyrian.set_layer_blend", &[("layer", Value::Int(layer)), ("mode", text("pass-through"))]);
+    assert!(s.run(&pass(2)).unwrap_err().to_string().contains("no blend mode `pass-through`"));
+    run(&mut s, "tyrian.add_group", &[]);
+    for name in blend_modes(true) {
+        run(&mut s, "tyrian.set_layer_blend", &[("layer", Value::Int(3)), ("mode", text(name))]);
+        assert_eq!(layers(&s).entry(3).unwrap().blend_name(), name);
+    }
+    s.run(&pass(3)).unwrap();
 }
 
 #[test]
