@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The command set `tyrian` (`docs/commands/tyrian.md`). Every edit names its layer by id, so a recipe
-//! needs no selection.
+//! needs no selection. `tyrian.select_layer` picks the one a person works on, for the window.
 
-use crate::layers::Layers;
+use crate::layers::{Entry, Layers};
 use abyss_hadal_core::{AppCommands, Args, CommandSpec, Context, Effect, Kind, ParamKind, ParamSpec, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth, EncodeFormat, EncodeSpec, MAX_PIXELS};
 use abyss_hadal_port_image_host::ImageHost;
@@ -27,6 +27,12 @@ fn name() -> ParamSpec {
 fn above() -> ParamSpec {
     let kind = ParamKind::Int { min: Some(-1), max: None };
     ParamSpec::optional("above", kind, Value::Int(-1), "The layer it goes on top of; 0 for the bottom, -1 for the top")
+}
+
+fn group() -> ParamSpec {
+    let kind = ParamKind::Int { min: Some(0), max: None };
+    let help = "The group whose bottom or top `above` means; 0 for outside every group. Above a layer, it goes in that layer's group";
+    ParamSpec::optional("group", kind, Value::Int(0), help)
 }
 
 /// Edits the active document, which is one of ours. A refused edit leaves it alone.
@@ -70,26 +76,51 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
             .help("Starts a transparent sRGB document with one empty layer"),
         move |ctx, a| new_canvas(ctx, a, images.clone()),
     );
-    r.register(edit("tyrian.add_layer", "Add layer", "Adds an empty layer").param(name()).param(above()), |ctx, a| {
-        change(ctx, |l| l.add(Content::pixels([0, 0]), a.text("name"), a.int("above")).map(drop))
+    r.register(edit("tyrian.add_layer", "Add layer", "Adds an empty layer").param(name()).param(above()).param(group()), |ctx, a| {
+        change(ctx, |l| l.add(Content::pixels([0, 0]), a.text("name"), a.int("above"), a.int("group")).map(drop))
     });
+    r.register(
+        edit("tyrian.add_group", "Add group", "Adds an empty group for layers").param(name()).param(above()).param(group()),
+        |ctx, a| change(ctx, |l| l.add(Content::Group { isolated: false }, a.text("name"), a.int("above"), a.int("group")).map(drop)),
+    );
     r.register(
         edit("tyrian.add_fill_layer", "Add fill layer", "Adds a layer of one colour")
             .param(ParamSpec::required("color", ParamKind::Color, "sRGB #RRGGBB or #RRGGBBAA"))
             .param(name())
-            .param(above()),
+            .param(above())
+            .param(group()),
         |ctx, a| {
             let c = Rgba::parse(a.text("color")).ok_or("bad colour")?;
             let fill = Content::Fill([c.r, c.g, c.b, c.a].map(|v| f32::from(v) / 255.0));
-            change(ctx, |l| l.add(fill, a.text("name"), a.int("above")).map(drop))
+            change(ctx, |l| l.add(fill, a.text("name"), a.int("above"), a.int("group")).map(drop))
         },
     );
-    r.register(edit("tyrian.remove_layer", "Delete layer", "Deletes a layer").param(layer()), |ctx, a| {
-        change(ctx, |l| l.remove(a.int("layer")))
-    });
-    r.register(edit("tyrian.move_layer", "Move layer", "Moves a layer up or down").param(layer()).param(above()), |ctx, a| {
-        change(ctx, |l| l.reorder(a.int("layer"), a.int("above")))
-    });
+    r.register(
+        edit("tyrian.remove_layer", "Delete layer", "Deletes a layer, or a group with everything in it").param(layer()),
+        |ctx, a| change(ctx, |l| l.remove(a.int("layer"))),
+    );
+    r.register(
+        edit("tyrian.move_layer", "Move layer", "Moves a layer up or down, or into or out of a group")
+            .param(layer())
+            .param(above())
+            .param(group()),
+        |ctx, a| change(ctx, |l| l.reorder(a.int("layer"), a.int("above"), a.int("group"))),
+    );
+    r.register(
+        CommandSpec::new("tyrian.select_layer", "Select layer", Kind::View)
+            .needs_document()
+            .param(layer())
+            .help("Picks the layer to work on in the window. Edits name their layer, so this is not part of the history"),
+        |ctx, a| {
+            let mut done = Ok(());
+            // Not recorded, so there is nothing to take back.
+            ctx.edit_active(|l: &mut Layers| {
+                done = l.select(a.int("layer"));
+                Box::new(|_| {})
+            })?;
+            done.map(|()| Effect::Done)
+        },
+    );
     r.register(
         edit("tyrian.rename_layer", "Rename layer", "Renames a layer").param(layer()).param(ParamSpec::required(
             "name",
@@ -121,12 +152,15 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
         |ctx, a| change(ctx, |l| l.set(a.int("layer"), |e| e.layer.opacity = a.float("opacity") as f32)),
     );
     r.register(
-        edit("tyrian.set_layer_blend", "Set blend mode", "Sets how a layer mixes with what is below it")
-            .param(layer())
-            .param(ParamSpec::required("mode", ParamKind::Text, "For example normal, multiply or soft-light")),
+        edit("tyrian.set_layer_blend", "Set blend mode", "Sets how a layer mixes with what is below it").param(layer()).param(
+            ParamSpec::required("mode", ParamKind::Text, "For example normal, multiply or soft-light; for a group also pass-through"),
+        ),
         |ctx, a| {
-            let mode = blend_mode(a)?;
-            change(ctx, |l| l.set(a.int("layer"), |e| e.layer.blend = mode))
+            let mut known = Ok(());
+            change(ctx, |l| {
+                l.set(a.int("layer"), |e| known = set_blend(e, a.text("mode")))?;
+                known
+            })
         },
     );
     r.register(
@@ -137,15 +171,32 @@ pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
     );
 }
 
-fn blend_mode(a: &Args) -> Result<BlendMode, String> {
-    let wanted = a.text("mode");
-    BlendMode::ALL.into_iter().find(|m| blend_name(*m) == wanted).ok_or_else(|| {
-        let names: Vec<_> = BlendMode::ALL.into_iter().map(blend_name).collect();
+fn set_blend(e: &mut Entry, wanted: &str) -> Result<(), String> {
+    if e.is_group() && wanted == PASS_THROUGH {
+        (e.layer.content, e.layer.blend) = (Content::Group { isolated: false }, BlendMode::Normal);
+        return Ok(());
+    }
+    let mode = BlendMode::ALL.into_iter().find(|m| blend_name(*m) == wanted);
+    e.layer.blend = mode.ok_or_else(|| {
+        let names: Vec<_> = blend_modes(e.is_group()).collect();
         format!("no blend mode `{wanted}`; there are {}", names.join(", "))
-    })
+    })?;
+    if e.is_group() {
+        e.layer.content = Content::Group { isolated: true };
+    }
+    Ok(())
+}
+
+/// The layers of a group with this mode mix with what is below the group, as if they were not in one.
+/// With any other mode they mix on their own first.
+pub(crate) const PASS_THROUGH: &str = "pass-through";
+
+/// The modes `tyrian.set_layer_blend` takes, for a group or for any other layer.
+pub fn blend_modes(group: bool) -> impl Iterator<Item = &'static str> {
+    group.then_some(PASS_THROUGH).into_iter().chain(BlendMode::ALL.into_iter().map(blend_name))
 }
 
 /// A blend mode in commands: the last part of its name in the port.
-fn blend_name(mode: BlendMode) -> &'static str {
+pub(crate) fn blend_name(mode: BlendMode) -> &'static str {
     mode.capability().map_or("normal", |c| c.rsplit('.').next().unwrap_or(c))
 }

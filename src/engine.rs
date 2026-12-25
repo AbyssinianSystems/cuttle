@@ -408,8 +408,7 @@ fn in_document_colours(mut graph: Graph, space: &ColorSpace) -> Graph {
 /// Edits that turn `have` into `want`. From the top down, so that a layer's place can be given by the
 /// one above it, which is already right.
 fn deltas(have: &Graph, want: &Graph) -> Vec<GraphDelta> {
-    let gone = have.layers.iter().filter(|l| want.layer(l.id).is_none());
-    let mut out: Vec<GraphDelta> = gone.map(|l| GraphDelta::Remove(l.id)).collect();
+    let mut out = vec![];
     let mut order: Vec<LayerId> = have.layers.iter().map(|l| l.id).filter(|id| want.layer(*id).is_some()).collect();
     let mut before = None;
     for layer in want.layers.iter().rev() {
@@ -426,6 +425,8 @@ fn deltas(have: &Graph, want: &Graph) -> Vec<GraphDelta> {
         }
         before = Some(layer.id);
     }
+    // Last, because a group takes along what is still in it.
+    out.extend(have.layers.iter().filter(|l| want.layer(l.id).is_none()).map(|l| GraphDelta::Remove(l.id)));
     out
 }
 
@@ -482,6 +483,27 @@ mod tests {
             let deltas = deltas(&have, &want);
             assert_eq!(have.applied(&deltas).unwrap(), want);
             assert!(deltas.len() <= most, "{deltas:?}");
+        }
+    }
+
+    #[test]
+    fn deltas_move_layers_in_and_out_of_groups() {
+        let within = |parent: Option<u64>, layer: Layer| Layer { parent: parent.map(LayerId), ..layer };
+        let pixels = |id| Layer::new(LayerId(id), Content::pixels([0, 0]));
+        let group = |id| Layer::new(LayerId(id), Content::Group { isolated: false });
+        let graphs = [
+            vec![],
+            vec![pixels(1), pixels(2), pixels(3)],
+            vec![pixels(1), within(Some(4), pixels(2)), group(4), pixels(3)],
+            // Its child stands before the group, and the group is new.
+            vec![within(Some(5), pixels(1)), within(Some(4), group(5)), group(4), pixels(2)],
+            vec![group(5), within(Some(5), group(4)), within(Some(4), pixels(1))],
+        ];
+        for have in &graphs {
+            for want in &graphs {
+                let (have, want) = (Graph { layers: have.clone() }, Graph { layers: want.clone() });
+                assert_eq!(have.applied(&deltas(&have, &want)).unwrap(), want);
+            }
         }
     }
 
