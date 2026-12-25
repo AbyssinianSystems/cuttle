@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: 2026 Abyssinian Systems
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[workspace]
+# Throwaway code with its own workspace and lockfile.
+exclude = ["spikes"]
+
+[package]
+name = "abyss-hadal-tyrian"
+description = "Tyrian, the raster editor of Hadal: a library crate that hadal links into the suite (hadal ADR-003)"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# As in hadal: a file that needs `unsafe` allows it at its top.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+# One revision for all of them. The URL is spelled exactly like this everywhere: hadal patches it by
+# this text (hadal ADR-003).
+[dependencies]
+abyss-hadal-core = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+abyss-hadal-port-image = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+abyss-hadal-port-image-host = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+abyss-hadal-port-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+colour-convert = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+cpu-pool = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+design-tokens = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+gpu-canvas = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c", default-features = false }
+port-harness = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+tokio = { version = "1", features = ["rt"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# The engines in process, for tests only (hadal `design-engine-ports.md` 3.6), and the reference
+# compositor to compare pixels with.
+abyss-hadal-adapter-image = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+abyss-hadal-adapter-raster = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+abyss-hadal-port-raster-conformance = { git = "https://github.com/AbyssinianSystems/hadal", rev = "7c49b182dadc3560104b47b21c5aa9ff7d095d0c" }
+png = "0.18"
+tempfile = "3"
