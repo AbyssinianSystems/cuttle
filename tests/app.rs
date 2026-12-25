@@ -6,12 +6,13 @@
 
 use abyss_hadal_adapter_image::ImageEngine;
 use abyss_hadal_adapter_raster::RasterEngine as Adapter;
-use abyss_hadal_core::{Config, DeviceChoice, EngineHealth, EngineState, Invocation, Shell, Value};
+use abyss_hadal_core::{Config, DeviceChoice, EngineHealth, EngineState, Invocation, Job, Shell, Value};
 use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec, ImagePort};
 use abyss_hadal_port_image_host::ImageHost;
 use abyss_hadal_port_raster::{BlendMode, ColorSpace, Depth, DocSpec, LayerId, Plane, RasterPort, Reply, Request, TILE};
 use abyss_hadal_port_raster_conformance::reference::{Tiles, composite, unpremultiply};
 use abyss_hadal_tyrian::{BACKGROUND, EngineLaunch, Layers, Tyrian, blend_modes};
+use brush_model::Point;
 use port_harness::adapter::{Handler, RequestCtx};
 use port_harness::supervisor::Launch;
 use port_harness::{Hello, PortError};
@@ -23,12 +24,12 @@ use std::time::Duration;
 const W: u32 = 300;
 const H: u32 = 270;
 
-/// What the adapter was asked. With `hang`, it is stuck on the next edit for longer than its deadline of
-/// 10 seconds, so that the supervisor starts another. While `broken`, every adapter that starts is refused.
+/// What the adapter was asked. It gets stuck on the next request that `hang` names, for longer than its
+/// deadline (30 seconds for a tile, 10 for an edit), so that the supervisor starts another. While `broken`, every adapter that starts is refused.
 #[derive(Default)]
 struct Watch {
     asked: Mutex<Vec<&'static str>>,
-    hang: AtomicBool,
+    hang: Mutex<Option<&'static str>>,
     broken: AtomicBool,
 }
 
@@ -54,11 +55,16 @@ impl Handler<RasterPort> for Watched {
             Request::WriteTile { .. } => "write",
             Request::RenderTile { .. } => "render",
             Request::Close { .. } => "close",
+            Request::StrokeBegin { .. } => "begin",
+            Request::StrokeAdd { .. } => "add",
+            Request::StrokeEnd { .. } => "end",
+            Request::StrokeCancel { .. } => "cancel",
             _ => "other",
         };
         self.1.asked.lock().unwrap().push(name);
-        if name == "delta" && self.1.hang.swap(false, Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_secs(12));
+        let stuck = self.1.hang.lock().unwrap().take_if(|on| *on == name).is_some();
+        if stuck {
+            std::thread::sleep(Duration::from_secs(if name == "render" { 32 } else { 12 }));
         }
         self.0.handle(req, ctx)
     }
@@ -318,7 +324,7 @@ fn a_lost_adapter_gets_the_document_again() {
     open(&mut s, &picture(d.path()));
     run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C080"))]);
     watch.take();
-    watch.hang.store(true, Ordering::SeqCst);
+    *watch.hang.lock().unwrap() = Some("delta");
     run(&mut s, "tyrian.set_layer_blend", &[("layer", Value::Int(2)), ("mode", text("screen"))]);
     assert_eq!((health(&s).state, health(&s).restarts), (EngineState::Up, 1));
     assert_eq!((watch.count("document"), watch.count("write"), watch.count("render")), (1, 4, 4));
@@ -332,7 +338,7 @@ fn an_adapter_that_does_not_come_back_costs_only_the_edit() {
     open(&mut s, &picture(d.path()));
     run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C080"))]);
     let before = layers(&s).clone();
-    watch.hang.store(true, Ordering::SeqCst);
+    *watch.hang.lock().unwrap() = Some("delta");
     watch.broken.store(true, Ordering::SeqCst);
     let blend = cmd("tyrian.set_layer_blend", &[("layer", Value::Int(2)), ("mode", text("screen"))]);
     let e = s.run(&blend).unwrap_err().to_string();
@@ -553,4 +559,272 @@ fn the_version_names_both_engines() {
     let (s, _) = shell();
     let version = s.engine_versions().remove(0).1.unwrap();
     assert!(version.contains("raster") && version.contains("image"), "{version}");
+}
+
+/// From left to right over the seam between the upper tiles, `n` points.
+fn points(n: u16, y: f32) -> Vec<Point> {
+    (0..n).map(|i| Point::new(200.0 + f32::from(i) * 100.0 / f32::from(n), y, f32::from(i) * 8.0)).collect()
+}
+
+fn stroke(layer: u64, brush: &str, points: &[Point]) -> Invocation {
+    let points = brush_model::text::write_points(points);
+    cmd("brush.stroke", &[("layer", text(layer.to_string())), ("brush", text(brush)), ("points", text(points))])
+}
+
+const RED: &str = "size=30 hardness=1 color=1,0,0";
+
+/// Does what the window does with the jobs of a stroke.
+fn finish(s: &mut Shell, mut jobs: Vec<Job>) -> Result<(), String> {
+    let mut done = Ok(());
+    while let Some(job) = jobs.pop() {
+        let (r, more) = s.finish(job.run());
+        done = done.and(r.map(drop).map_err(|e| e.to_string()));
+        jobs.extend(more);
+    }
+    done
+}
+
+fn pixel(s: &Shell, x: u32, y: u32) -> [u8; 4] {
+    s.active_doc().unwrap().image().unwrap().pyramid.pixel(0, x.into(), y.into())
+}
+
+#[test]
+fn a_stroke_on_the_canvas_is_the_same_as_its_command() {
+    let d = tempfile::tempdir().unwrap();
+    let file = picture(d.path());
+    let (mut s, watch) = shell();
+    open(&mut s, &file);
+    run(&mut s, "tyrian.add_layer", &[]);
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#0000FF80"))]);
+    run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(2))]);
+    run(&mut s, "brush.use", &[("brush", text(RED))]);
+    let before = shown(&s);
+    watch.take();
+
+    let all = points(40, 50.0);
+    let jobs = s.begin_stroke(all[0], 3).unwrap();
+    finish(&mut s, jobs).unwrap();
+    let mut growing = vec![];
+    for some in all[1..].chunks(13) {
+        let jobs = s.add_to_stroke(some);
+        finish(&mut s, jobs).unwrap();
+        growing.push(shown(&s).iter().zip(&before).filter(|(a, b)| a != b).count());
+    }
+    assert!(growing[0] > 0 && growing.is_sorted_by(|a, b| a < b), "it shows while it is drawn: {growing:?}");
+    assert!(layers(&s).entry(2).unwrap().strokes.is_empty() && s.history().0.len() == 2);
+    assert_eq!((watch.count("begin"), watch.count("add"), watch.count("end")), (1, 4, 0));
+    assert!(watch.count("render") <= 2 * 4, "only the tiles it is on");
+    let (r, jobs) = s.end_stroke().unwrap();
+    assert_eq!(r.unwrap(), "Paint Stroke");
+    finish(&mut s, jobs).unwrap();
+    assert_eq!((watch.count("begin"), watch.count("add"), watch.count("end")), (1, 4, 1), "it is not painted again");
+    assert_eq!((layers(&s).entry(2).unwrap().strokes.len(), s.history().0.len()), (1, 3));
+    let [r, _, b, _] = pixel(&s, 250, 50);
+    assert!(r > 120 && b > 120, "under the blue layer");
+
+    let (mut other, _) = shell();
+    open(&mut other, &file);
+    run(&mut other, "tyrian.add_layer", &[]);
+    run(&mut other, "tyrian.add_fill_layer", &[("color", text("#0000FF80"))]);
+    let recorded = s.history().0.last().unwrap().invocation.clone();
+    other.run(&recorded).unwrap();
+    assert!(shown(&other) == shown(&s));
+}
+
+#[test]
+fn undo_and_redo_put_the_tiles_back() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, watch) = shell();
+    open(&mut s, &picture(d.path()));
+    let mut states = vec![shown(&s)];
+    for (y, brush) in [(50.0, RED), (60.0, "size=30 mode=erase"), (70.0, "size=20 smudge=0.7 color=0,1,0")] {
+        s.run(&stroke(1, brush, &points(9, y))).unwrap();
+        assert!(states.last().unwrap() != &shown(&s));
+        states.push(shown(&s));
+    }
+    assert!(states[2].iter().zip(&states[1]).any(|(erased, before)| erased[3] < before[3]));
+    watch.take();
+    for step in ["history.undo", "history.redo"] {
+        for n in 1..=3 {
+            run(&mut s, step, &[]);
+            let want = if step == "history.undo" { 3 - n } else { n };
+            assert!(shown(&s) == states[want], "{step} to {want}");
+        }
+    }
+    assert_eq!((watch.count("begin"), watch.count("document")), (0, 0), "nothing is painted again");
+    assert_eq!((watch.count("write"), watch.count("render")), (2 * 6, 2 * 6), "and only the two tiles are touched");
+
+    // With its layer deleted and back, and after another stroke instead of the undone one.
+    run(&mut s, "tyrian.remove_layer", &[("layer", Value::Int(1))]);
+    run(&mut s, "history.undo", &[]);
+    assert!(shown(&s) == states[3]);
+    run(&mut s, "history.undo", &[]);
+    s.run(&stroke(1, RED, &points(9, 90.0))).unwrap();
+    assert_eq!(watch.count("begin"), 1);
+    run(&mut s, "history.undo", &[]);
+    run(&mut s, "history.undo", &[]);
+    assert!(shown(&s) == states[1]);
+}
+
+#[test]
+fn a_cancelled_stroke_leaves_the_picture_alone() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, watch) = shell();
+    open(&mut s, &picture(d.path()));
+    run(&mut s, "brush.use", &[("brush", text(RED))]);
+    let before = shown(&s);
+    let all = points(20, 50.0);
+    let jobs = s.begin_stroke(all[0], 0).unwrap();
+    finish(&mut s, jobs).unwrap();
+    let jobs = s.add_to_stroke(&all);
+    finish(&mut s, jobs).unwrap();
+    assert!(shown(&s) != before);
+    let jobs = s.cancel_stroke();
+    finish(&mut s, jobs).unwrap();
+    assert!(shown(&s) == before);
+    assert_eq!((watch.count("cancel"), s.history().0.len()), (1, 0));
+    // An edit during a stroke does not lose it.
+    let jobs = s.begin_stroke(all[0], 0).unwrap();
+    finish(&mut s, jobs).unwrap();
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#0000FF80"))]);
+    let jobs = s.add_to_stroke(&all[1..]);
+    finish(&mut s, jobs).unwrap();
+    let (r, jobs) = s.end_stroke().unwrap();
+    r.unwrap();
+    finish(&mut s, jobs).unwrap();
+    let shows = shown(&s);
+    let whole = s.history().0.last().unwrap().invocation.clone();
+    run(&mut s, "history.undo", &[]);
+    s.run(&whole).unwrap();
+    assert!(shown(&s) == shows);
+}
+
+#[test]
+fn an_adapter_lost_during_a_stroke_loses_none_of_it() {
+    let d = tempfile::tempdir().unwrap();
+    let file = picture(d.path());
+    let all = points(20, 50.0);
+    let paint = |hang: bool| {
+        let (mut s, watch) = shell();
+        open(&mut s, &file);
+        run(&mut s, "brush.use", &[("brush", text(RED))]);
+        s.run(&stroke(1, "size=9", &points(5, 20.0))).unwrap();
+        let jobs = s.begin_stroke(all[0], 0).unwrap();
+        finish(&mut s, jobs).unwrap();
+        for (i, some) in all[1..].chunks(7).enumerate() {
+            if hang && i == 1 {
+                *watch.hang.lock().unwrap() = Some("render");
+            }
+            let jobs = s.add_to_stroke(some);
+            finish(&mut s, jobs).unwrap();
+        }
+        let (r, jobs) = s.end_stroke().unwrap();
+        r.unwrap();
+        finish(&mut s, jobs).unwrap();
+        assert_eq!(health(&s).restarts, u32::from(hang));
+        shown(&s)
+    };
+    assert!(paint(true) == paint(false));
+}
+
+#[test]
+fn a_stroke_an_ended_adapter_had_is_painted_by_the_next() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, watch) = shell();
+    open(&mut s, &picture(d.path()));
+    run(&mut s, "brush.use", &[("brush", text(RED))]);
+    let all = points(20, 50.0);
+    let jobs = s.begin_stroke(all[0], 0).unwrap();
+    finish(&mut s, jobs).unwrap();
+    *watch.hang.lock().unwrap() = Some("render");
+    watch.broken.store(true, Ordering::SeqCst);
+    let jobs = s.add_to_stroke(&all[1..9]);
+    assert!(finish(&mut s, jobs).unwrap_err().contains("restarts exhausted"));
+    assert!(s.is_painting(), "the hand is still down");
+    watch.broken.store(false, Ordering::SeqCst);
+    let jobs = s.add_to_stroke(&all[9..]);
+    finish(&mut s, jobs).unwrap();
+    let (r, jobs) = s.end_stroke().unwrap();
+    r.unwrap();
+    finish(&mut s, jobs).unwrap();
+    let got = shown(&s);
+    run(&mut s, "history.undo", &[]);
+    check(&s, "before the stroke");
+    s.run(&stroke(1, RED, &all)).unwrap();
+    assert!(shown(&s) == got);
+}
+
+#[test]
+fn a_layer_that_takes_no_strokes_says_why() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C0")), ("name", text("Sky"))]);
+    run(&mut s, "tyrian.add_group", &[("name", text("Set"))]);
+    run(&mut s, "tyrian.add_layer", &[("group", Value::Int(3))]);
+    let before = (layers(&s).clone(), shown(&s));
+    let at = points(2, 9.0);
+    for (layer, why) in [(2, "layer 2 (`Sky`) is a fill layer"), (3, "layer 3 (`Set`) is a group"), (9, "no layer 9")] {
+        let e = s.run(&stroke(layer, RED, &at)).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        if layer != 9 {
+            run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(layer as i64))]);
+            assert!(s.begin_stroke(at[0], 0).unwrap_err().contains(why));
+        }
+    }
+    let mask = stroke(1, RED, &at).arg("mask", Value::Int(0));
+    assert!(s.run(&mask).unwrap_err().to_string().contains("masks"));
+    run(&mut s, "tyrian.select_layer", &[("layer", Value::Int(4))]);
+    assert!((layers(&s).clone(), shown(&s)) == before);
+    run(&mut s, "tyrian.set_layer_visible", &[("layer", Value::Int(3)), ("visible", Value::Bool(false))]);
+    assert!(s.begin_stroke(at[0], 0).unwrap_err().contains("layer 3 (`Set`) is hidden"));
+}
+
+/// A picture that is white on the right half, for a tip.
+fn tip(path: &Path, width: u32) {
+    let mut e = png::Encoder::new(std::fs::File::create(path).unwrap(), width, 300);
+    e.set_color(png::ColorType::Grayscale);
+    let px: Vec<u8> = (0..300 * width).map(|i| if i % width < width / 2 { 0 } else { 255 }).collect();
+    e.write_header().unwrap().write_image_data(&px).unwrap();
+}
+
+#[test]
+fn brushes_paint_with_the_pictures_they_name() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#FFFFFF"))]);
+    run(&mut s, "tyrian.add_layer", &[]);
+    let (half, large) = (d.path().join("half.png"), d.path().join("large.png"));
+    tip(&half, 300);
+    tip(&large, 1025);
+    let dab = [Point::new(100.0, 100.0, 0.0), Point::new(100.1, 100.0, 1.0)];
+    let mut brush = brush_model::text::read_brush("size=80 color=1,0,0").unwrap();
+    let mut paint = |s: &mut Shell, path: &Path| {
+        brush.tip = Some(path.to_str().unwrap().into());
+        s.run(&stroke(3, &brush_model::text::write_brush(&brush), &dab)).map_err(|e| e.to_string())
+    };
+    assert!(paint(&mut s, &large).unwrap_err().contains("1025 x 300 is too large"));
+    assert!(paint(&mut s, &d.path().join("none.png")).unwrap_err().contains("none.png"));
+    assert!(layers(&s).entry(3).unwrap().strokes.is_empty(), "taken back");
+    paint(&mut s, &half).unwrap();
+    assert_eq!((pixel(&s, 80, 100), pixel(&s, 120, 100)), ([255; 4], [255, 0, 0, 255]));
+}
+
+#[test]
+fn a_brush_colour_looks_the_same_in_linear_light() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("in.tif");
+    let (colour, bytes) = (Colour::default(), [0f32; 16].map(f32::to_ne_bytes).concat());
+    let spec = EncodeSpec { format: EncodeFormat::Tiff, width: 2, height: 2, depth: FileDepth::F32, channels: Channels::Rgba, colour };
+    let written = images().write(&path, spec, |_, _, out| {
+        out[..bytes.len()].copy_from_slice(&bytes);
+        Ok(())
+    });
+    written.unwrap();
+    let (mut s, _) = shell();
+    open(&mut s, &path);
+    s.run(&stroke(1, "size=9 hardness=1 color=0.5,0.2,1", &[Point::new(1.0, 1.0, 0.0)])).unwrap();
+    let got = pixel(&s, 0, 0);
+    assert!(got.iter().zip([128, 51, 255, 255]).all(|(g, want)| g.abs_diff(want) <= 1), "{got:?}");
 }

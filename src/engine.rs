@@ -11,20 +11,22 @@
 //! Calls block, but the shell runs this on its own worker thread (hadal ADR-012).
 
 use crate::layers::{BACKGROUND, Layers};
-use abyss_hadal_core::{Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, PortEngine, Pyramid};
+use crate::painting::{Moments, Pictures, Strokes, changes};
+use abyss_hadal_core::{Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, LiveStroke, PortEngine, Pyramid};
 use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec};
 use abyss_hadal_port_image_host::{ImageData, ImageHost};
 use abyss_hadal_port_raster::{
-    ColorSpace, Content, Depth, DocSpec, Graph, GraphDelta, LayerId, Plane, RasterClient, RasterDoc, RasterPort, TILE, tile_grid,
-    tiles_under,
+    ColorSpace, Content, Depth, DocSpec, Graph, GraphDelta, LayerId, LayerTiles, Plane, RasterClient, RasterDoc, RasterPort, Rect, TILE,
+    tile_grid, tiles_under,
 };
+use brush_model::{Setup, Stroke};
 use colour_convert::ToSrgb;
 use cpu_pool::{Pool, Priority};
 use gpu_canvas::TILE_BYTES;
-use port_harness::PortDescriptor;
 use port_harness::manifest::LoadedManifest;
 use port_harness::runtime::SharedRuntime;
 use port_harness::supervisor::{AdapterState, Launch};
+use port_harness::{PortDescriptor, PortError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -69,7 +71,7 @@ struct Running {
 struct Held {
     /// The file's pixels, shared with the engine's copy. Kept for when the background comes back
     /// after it was deleted, and for a new adapter.
-    background: Vec<Arc<[u8]>>,
+    background: LayerTiles,
     spec: DocSpec,
     /// The file's colour data behind `spec`, for exports.
     colour: Colour,
@@ -78,10 +80,25 @@ struct Held {
     notice: Option<String>,
     /// `None` until the running adapter has the document.
     doc: Option<RasterDoc>,
+    /// The strokes in the tiles that `doc` has of each layer. A layer that is not in here has to be
+    /// looked at.
+    painted: BTreeMap<LayerId, Strokes>,
+    /// The stroke that is open in `doc`.
+    open: Option<Open>,
+    moments: Moments,
     /// Canvas tiles to render again.
     stale: BTreeSet<(u32, u32)>,
     /// What the canvas shows. The shell gets snapshots, which share the tiles.
     pixels: Option<Pyramid>,
+}
+
+/// A stroke under way, as the adapter has it.
+struct Open {
+    id: u64,
+    layer: LayerId,
+    setup: Arc<Setup>,
+    /// How many of its points the adapter has.
+    sent: usize,
 }
 
 /// The raster port's [`PortEngine`]. It stays here while Tyrian is the only app on that port (hadal
@@ -91,6 +108,7 @@ pub struct RasterEngine {
     images: Arc<ImageHost>,
     running: Option<Running>,
     docs: BTreeMap<DocId, Held>,
+    pictures: Pictures,
     /// Restarts by adapters this engine has already replaced.
     restarts_before: u32,
     /// Why the adapter last went down for good or could not start.
@@ -107,6 +125,7 @@ impl RasterEngine {
             images,
             running: None,
             docs: BTreeMap::new(),
+            pictures: Pictures::default(),
             restarts_before: 0,
             last_loss: None,
             device: DeviceChoice::CPU,
@@ -150,7 +169,7 @@ impl RasterEngine {
         self.restarts_before += r.client.client.restarts();
         self.last_loss = Some(why);
         for held in self.docs.values_mut() {
-            held.doc = None;
+            held.forget();
         }
     }
 
@@ -163,47 +182,65 @@ impl RasterEngine {
             FileDepth::F32 => Depth::F32,
         };
         let spec = DocSpec { width: info.width, height: info.height, depth, color_space: color_space(&colour, depth) };
-        Ok(Held { background: tiles, spec, colour, to_srgb, notice, doc: None, stale: BTreeSet::new(), pixels: None })
+        let (cols, _) = tile_grid((spec.width, spec.height), 0);
+        let at = |i: usize| ((i as u32 % cols) as i32, (i as u32 / cols) as i32);
+        Ok(Held {
+            background: tiles.into_iter().enumerate().map(|(i, t)| (at(i), t)).collect(),
+            spec,
+            colour,
+            to_srgb,
+            notice,
+            doc: None,
+            painted: BTreeMap::new(),
+            open: None,
+            moments: Moments::default(),
+            stale: BTreeSet::new(),
+            pixels: None,
+        })
     }
 
-    /// Brings the engine's copy of a document to `want`, and hands the canvas what changed.
-    fn update(&mut self, docs: &mut EngineDocs, id: DocId, want: &Layers) -> Result<(), String> {
+    /// Brings the engine's copy of a document to `want` with `live` on it, and hands the canvas what
+    /// changed.
+    fn update(&mut self, docs: &mut EngineDocs, id: DocId, want: &Layers, live: Option<&LiveStroke>) -> Result<(), String> {
         self.running()?;
         let Running { rt, client } = self.running.as_ref().expect("running");
         let held = self.docs.get_mut(&id).expect("read before");
         let graph = in_document_colours(want.graph(), &held.spec.color_space);
         let size = (held.spec.width, held.spec.height);
-        let whole = [0, 0, size.0, size.1];
-        // Until the engine has answered, anything can have changed.
-        let settle = |stale: &mut BTreeSet<_>, changed: Result<Vec<_>, _>| match changed {
-            Ok(rects) => {
-                stale.extend(tiles_under(size, 0, &rects));
-                Ok(())
-            }
-            Err(e) => {
-                stale.extend(tiles_under(size, 0, &[whole]));
-                Err(failed(e))
-            }
-        };
         if held.doc.is_none() {
-            let doc = block(rt, client.create(held.spec.clone(), Graph::default())).map_err(failed)?;
-            held.doc = Some(doc);
-            held.stale.extend(tiles_under(size, 0, &[whole]));
+            held.forget();
+            held.doc = Some(block(rt, client.create(held.spec.clone(), Graph::default())).map_err(failed)?);
+            held.stale.extend(tiles_under(size, 0, &[[0, 0, size.0, size.1]]));
         }
-        let doc = held.doc.as_mut().expect("just set");
-        let deltas = deltas(doc.graph(), &graph);
+        let mut hand = Hand { rt, client, images: &self.images, pictures: &mut self.pictures };
+        let deltas = deltas(held.doc.as_ref().expect("just set").graph(), &graph);
+        // The document takes no other edit while a stroke is open.
+        let goes_on = |o: &Open| live.is_some_and(|l| l.id == o.id) && deltas.is_empty() && held.has_painted(want);
+        if !held.open.as_ref().is_some_and(goes_on) {
+            hand.close_stroke(held, want)?;
+        }
         if !deltas.is_empty() {
-            settle(&mut held.stale, block(rt, client.apply(doc, deltas)))?;
+            let doc = held.doc.as_mut().expect("just set");
+            let changed = block(rt, client.apply(doc, deltas));
+            held.painted.retain(|layer, _| graph.has_plane(*layer, Plane::Pixels));
+            held.settle(changed).map_err(failed)?;
         }
-        if doc.graph().has_plane(BACKGROUND, Plane::Pixels) && doc.tiles(BACKGROUND, Plane::Pixels).is_none() {
-            let (cols, _) = tile_grid(size, 0);
-            let at = |i: usize| ((i as u32 % cols) as i32, (i as u32 / cols) as i32);
-            let tiles = held.background.iter().enumerate().map(|(i, t)| (at(i), Some(t.clone()))).collect();
-            settle(&mut held.stale, block(rt, client.write_tiles(doc, BACKGROUND, Plane::Pixels, tiles)))?;
+        for e in want.entries().iter().filter(|e| graph.has_plane(e.layer.id, Plane::Pixels)) {
+            hand.bring_strokes(held, e.layer.id, &e.strokes)?;
+        }
+        if let Some(live) = live
+            && let Err(e) = hand.follow(held, live)
+        {
+            // Otherwise it starts again with the next request.
+            if !e.lost {
+                docs.refuse_stroke(live.id);
+            }
+            return Err(e.why);
         }
         if held.stale.is_empty() {
             return Ok(());
         }
+        let doc = held.doc.as_mut().expect("just set");
         let stale: Vec<_> = held.stale.iter().map(|&(x, y)| (y, x)).collect::<BTreeSet<_>>().into_iter().map(|(y, x)| (x, y)).collect();
         let mut tiles = Vec::with_capacity(stale.len());
         for wave in stale.chunks(WAVE) {
@@ -224,6 +261,181 @@ impl RasterEngine {
             }
         }
         Ok(())
+    }
+}
+
+/// Why the engine did not take a stroke.
+struct Refused {
+    why: String,
+    /// The adapter went down: the stroke itself may be fine.
+    lost: bool,
+}
+
+impl From<PortError> for Refused {
+    fn from(e: PortError) -> Refused {
+        Refused { lost: matches!(e, PortError::AdapterLost(_)), why: failed(e) }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Refused {
+        Refused { why, lost: false }
+    }
+}
+
+impl From<Refused> for String {
+    fn from(e: Refused) -> String {
+        e.why
+    }
+}
+
+impl Held {
+    /// The adapter's copy is gone.
+    fn forget(&mut self) {
+        (self.doc, self.open) = (None, None);
+        self.painted.clear();
+    }
+
+    fn doc(&mut self) -> &mut RasterDoc {
+        self.doc.as_mut().expect("created before it is painted on")
+    }
+
+    /// Whether `doc` has the strokes of every layer, besides one that is open.
+    fn has_painted(&self, want: &Layers) -> bool {
+        want.entries().iter().all(|e| self.painted.get(&e.layer.id).map_or(e.strokes.is_empty(), |s| *s == e.strokes))
+    }
+
+    /// Notes what an edit changed. Until the engine has answered, anything can have.
+    fn settle(&mut self, changed: Result<Vec<Rect>, PortError>) -> Result<(), PortError> {
+        let size = (self.spec.width, self.spec.height);
+        let (rects, done) = match changed {
+            Ok(rects) => (rects, Ok(())),
+            Err(e) => (vec![[0, 0, size.0, size.1]], Err(e)),
+        };
+        self.stale.extend(tiles_under(size, 0, &rects));
+        // The client lets go of a stroke that the engine refused.
+        if self.doc.as_ref().is_none_or(|d| !d.is_painting()) {
+            self.open = None;
+        }
+        done
+    }
+
+    /// A layer's tiles as `doc` has them.
+    fn tiles(&self, layer: LayerId) -> LayerTiles {
+        self.doc.as_ref().and_then(|d| d.tiles(layer, Plane::Pixels)).cloned().unwrap_or_default()
+    }
+}
+
+/// Paints on the adapter's documents.
+struct Hand<'a> {
+    rt: &'a SharedRuntime,
+    client: &'a RasterClient,
+    images: &'a ImageHost,
+    pictures: &'a mut Pictures,
+}
+
+impl Hand<'_> {
+    /// Ends the open stroke, if there is one: for good if `want` has it as the next one on its layer, else
+    /// it is taken back.
+    fn close_stroke(&mut self, held: &mut Held, want: &Layers) -> Result<(), String> {
+        let Some(open) = held.open.take() else {
+            // One the adapter was lost with is still in the client's copy.
+            if held.doc().is_painting() {
+                let changed = block(self.rt, self.client.cancel_stroke(held.doc()));
+                held.settle(changed).map_err(failed)?;
+            }
+            return Ok(());
+        };
+        let layer = open.layer;
+        let before = held.painted.remove(&layer).unwrap_or_default();
+        let next = want.entry(layer.0).filter(|e| e.strokes.len() > before.len() && e.strokes.starts_with(&before));
+        let next = next.and_then(|e| Some((e.strokes.first(before.len() + 1), e.strokes.iter().nth(before.len())?)));
+        // As many points as were sent, because they only ever get more.
+        let next = next.filter(|(_, s)| s.setup == *open.setup && s.points.len() >= open.sent);
+        let Some((strokes, stroke)) = next else {
+            let changed = block(self.rt, self.client.cancel_stroke(held.doc()));
+            held.settle(changed).map_err(failed)?;
+            held.painted.insert(layer, before);
+            return Ok(());
+        };
+        let tiles = held.tiles(layer);
+        let rest = &stroke.points[open.sent..];
+        self.finish(held, rest).map_err(failed)?;
+        held.moments.add(layer, strokes.clone(), &tiles, held.tiles(layer));
+        held.painted.insert(layer, strokes);
+        Ok(())
+    }
+
+    /// Paints the last points of the open stroke, and ends it.
+    fn finish(&self, held: &mut Held, rest: &[brush_model::Point]) -> Result<(), PortError> {
+        if !rest.is_empty() {
+            let changed = block(self.rt, self.client.add_points(held.doc(), rest));
+            held.settle(changed)?;
+        }
+        let changed = block(self.rt, self.client.end_stroke(held.doc()));
+        held.settle(changed)
+    }
+
+    fn begin(&mut self, held: &mut Held, layer: LayerId, setup: &Setup) -> Result<(), Refused> {
+        let images = self.pictures.of(&setup.brush, self.images)?;
+        let mut setup = setup.clone();
+        if held.spec.color_space == ColorSpace::LinearSrgb {
+            setup.brush.color = setup.brush.color.map(to_linear);
+            setup.brush.second_color = setup.brush.second_color.map(to_linear);
+        }
+        let begun = block(self.rt, self.client.begin_stroke(held.doc(), layer, Plane::Pixels, setup, images));
+        Ok(held.settle(begun.map(|()| vec![]))?)
+    }
+
+    /// Gives a layer the pixels it has after `want`: from the nearest moment that is kept, or from the
+    /// opened image, and then by painting what is left.
+    fn bring_strokes(&mut self, held: &mut Held, layer: LayerId, want: &Strokes) -> Result<(), String> {
+        if held.painted.get(&layer) == Some(want) {
+            return Ok(());
+        }
+        // Not known until all of this has worked.
+        let there = held.painted.remove(&layer).filter(|s| want.starts_with(s)).map(|s| s.len());
+        let kept = held.moments.nearest(layer, want);
+        let from = match (there, kept) {
+            (Some(there), kept) if kept.is_none_or(|(n, _)| n <= there) => there,
+            (_, kept) => {
+                let nothing = LayerTiles::new();
+                let first = if layer == BACKGROUND { &held.background } else { &nothing };
+                let (from, tiles) = kept.unwrap_or((0, first));
+                let edits = changes(&held.tiles(layer), tiles);
+                if !edits.is_empty() {
+                    let changed = block(self.rt, self.client.write_tiles(held.doc(), layer, Plane::Pixels, edits));
+                    held.settle(changed).map_err(failed)?;
+                }
+                from
+            }
+        };
+        for (i, Stroke { setup, points }) in want.iter().enumerate().skip(from) {
+            let tiles = held.tiles(layer);
+            self.begin(held, layer, setup)?;
+            self.finish(held, points).map_err(failed)?;
+            held.moments.add(layer, want.first(i + 1), &tiles, held.tiles(layer));
+        }
+        held.painted.insert(layer, want.clone());
+        Ok(())
+    }
+
+    /// Goes on with the stroke under the pointer.
+    fn follow(&mut self, held: &mut Held, live: &LiveStroke) -> Result<(), Refused> {
+        if held.open.is_none() {
+            let layer = LayerId(live.target.layer);
+            self.begin(held, layer, &live.setup)?;
+            held.open = Some(Open { id: live.id, layer, setup: live.setup.clone(), sent: 0 });
+        }
+        let Some(open) = &mut held.open else { return Ok(()) };
+        let new = &live.points[open.sent..];
+        if new.is_empty() {
+            return Ok(());
+        }
+        // The client keeps them, also if the adapter goes down now.
+        open.sent = live.points.len();
+        let changed = block(self.rt, self.client.add_points(held.doc(), new));
+        Ok(held.settle(changed)?)
     }
 }
 
@@ -248,14 +460,18 @@ impl PortEngine for RasterEngine {
                 tracing::warn!(doc = id.0, "the raster engine could not close a document: {e}");
             }
         }
-        let wanted: Vec<(DocId, PathBuf, String, Layers)> =
-            docs.iter().filter_map(|d| Some((d.id(), d.source().into(), d.name().into(), d.state_as::<Layers>()?.clone()))).collect();
+        let wanted: Vec<_> = docs
+            .iter()
+            .filter_map(|d| {
+                Some((d.id(), PathBuf::from(d.source()), d.name().to_string(), d.state_as::<Layers>()?.clone(), d.stroke().cloned()))
+            })
+            .collect();
         // One document's trouble does not hold up the others.
         let mut first = Ok(());
-        for (id, source, name, layers) in wanted {
+        for (id, source, name, layers, live) in wanted {
             let new = !self.docs.contains_key(&id);
             let done = if new { self.read(&source).map(|held| drop(self.docs.insert(id, held))) } else { Ok(()) };
-            let done = done.and_then(|()| self.update(docs, id, &layers));
+            let done = done.and_then(|()| self.update(docs, id, &layers, live.as_ref()));
             if let Err(e) = done {
                 // Never shown: a file that cannot be opened does not stay open.
                 if self.docs.get(&id).is_none_or(|held| held.pixels.is_none()) {
@@ -390,15 +606,17 @@ fn is_grey(tile: &[u8], depth: FileDepth) -> bool {
     tile.chunks_exact(4 * n).all(|px| px[..n] == px[n..2 * n] && px[..n] == px[2 * n..3 * n])
 }
 
+fn to_linear(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
 /// Fill colours as the document's own numbers. Only linear light is converted: in a document with
 /// another profile the sRGB numbers are used as they are, which is a little off.
 fn in_document_colours(mut graph: Graph, space: &ColorSpace) -> Graph {
     if *space == ColorSpace::LinearSrgb {
         for layer in &mut graph.layers {
             if let Content::Fill([r, g, b, _]) = &mut layer.content {
-                for v in [r, g, b] {
-                    *v = if *v <= 0.04045 { *v / 12.92 } else { ((*v + 0.055) / 1.055).powf(2.4) };
-                }
+                [*r, *g, *b] = [*r, *g, *b].map(to_linear);
             }
         }
     }

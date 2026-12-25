@@ -4,7 +4,7 @@ Tyrian is the raster editor of [Hadal](https://github.com/AbyssinianSystems/hada
 
 ## Status
 
-Pre-alpha. The library crate `abyss-hadal-tyrian` opens PNG, JPEG, TIFF and WebP files as layers, starts blank canvases, edits the layers by command and exports PNG. It runs inside hadal.
+Pre-alpha. The library crate `abyss-hadal-tyrian` opens PNG, JPEG, TIFF and WebP files as layers, starts blank canvases, edits and paints on the layers, and exports PNG. It runs inside hadal.
 
 - Commands: [`docs/commands/tyrian.md`](docs/commands/tyrian.md)
 - Engine spike: [`docs/engine-spike.md`](docs/engine-spike.md)
