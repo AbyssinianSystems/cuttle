@@ -4,18 +4,20 @@
 //! Tyrian, the raster editor of Hadal, behind the shell's [`App`] trait (hadal ADR-003).
 //!
 //! An image file opens as the bottom layer of a document. The document's state is its layers and
-//! groups ([`Layers`]), which the `tyrian.*` commands edit. Pixels come from the raster port, out of process
+//! groups with the strokes painted on them ([`Layers`]), which the `tyrian.*` commands and `brush.stroke` edit. Pixels come from the raster port, out of process
 //! ([`RasterEngine`]); files are read and written through the image codec port.
 
 mod commands;
 mod engine;
 mod layers;
+mod painting;
 
 pub use commands::blend_modes;
 pub use engine::{EngineLaunch, RasterEngine};
 pub use layers::{BACKGROUND, Entry, Layers, Row};
+pub use painting::Strokes;
 
-use abyss_hadal_core::{App, AppCommands, DocState, ImageOpener, PortEngine};
+use abyss_hadal_core::{App, AppCommands, DocState, ImageOpener, Painter, PortEngine};
 use abyss_hadal_port_image_host::ImageHost;
 use std::path::Path;
 use std::sync::Arc;
@@ -64,6 +66,10 @@ impl App for Tyrian {
 
     fn new_doc(&self, _source: &Path) -> Box<dyn DocState> {
         Box::new(Layers::of_image())
+    }
+
+    fn painter(&self) -> Option<&dyn Painter> {
+        Some(self)
     }
 
     fn engines(&mut self) -> Vec<Box<dyn PortEngine>> {

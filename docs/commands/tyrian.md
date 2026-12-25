@@ -17,3 +17,11 @@ What holds for all of them:
 - `tyrian.select_layer` picks the layer a person works on. It is not an edit: it is not in the history or in recipes, and no edit reads it. A new layer is selected, and undo brings back the selection from before the edit.
 - Colours are sRGB. In a linear-light document they are converted. In one with another colour profile the numbers are used as they are, which is a little off.
 - An edit the engine could not take, such as clipping the lowest layer, is refused and changes nothing.
+
+Tyrian's documents also take the shell's command set `brush` (hadal `docs/commands/brush.md`). What `brush.stroke` does here:
+
+- It paints on the pixels of the layer it names, hidden or not. Groups and fill layers have no pixels and are refused. Painting on masks is not there yet, so `mask` has to be -1.
+- With the mouse a stroke goes on the selected layer, and one that does not show, itself or through its group, is refused.
+- The strokes are part of the layer. Undo and redo put back the pixels that were there, from up to 512 MiB of them for each document. Past that a layer is painted again from its strokes, which looks the same and takes longer.
+- `color` and `second_color` follow the rule for colours above.
+- The pictures a brush names, for its tip or its grain, are files of up to 1024 x 1024 pixels. Light parts of the picture paint, dark and transparent ones do not. The stroke holds the path as it was written, so a recipe with such a brush needs the same files on another computer.

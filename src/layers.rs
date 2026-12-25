@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Abyssinian Systems
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A document's layers: what its commands edit and its engine follows. It holds no pixels.
+//! A document's layers: what its commands edit and its engine follows. It holds strokes, but no pixels.
 
 use crate::commands::{PASS_THROUGH, blend_name};
+use crate::painting::Strokes;
 use abyss_hadal_port_raster::{Content, Graph, Layer, LayerId};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -18,6 +19,8 @@ pub struct Entry {
     /// As the raster port has it, except that the colour of a fill is sRGB whatever the document's
     /// colours are.
     pub layer: Layer,
+    /// What was painted on it, over the picture if it is the opened image. Only a layer of pixels has any.
+    pub strokes: Strokes,
 }
 
 impl Entry {
@@ -59,7 +62,8 @@ pub struct Layers {
 impl Layers {
     /// The document an image file opens as.
     pub fn of_image() -> Layers {
-        let background = Entry { name: "Background".into(), layer: Layer::new(BACKGROUND, Content::pixels([0, 0])) };
+        let background =
+            Entry { name: "Background".into(), layer: Layer::new(BACKGROUND, Content::pixels([0, 0])), strokes: Strokes::default() };
         Layers { entries: Arc::new(vec![background]), next: BACKGROUND.0 + 1, selected: Some(BACKGROUND) }
     }
 
@@ -112,7 +116,8 @@ impl Layers {
         let kind = if matches!(content, Content::Group { .. }) { "Group" } else { "Layer" };
         let name = if name.is_empty() { format!("{kind} {id}") } else { name.into() };
         self.change(|entries| {
-            entries.insert(at, Entry { name, layer: Layer { parent, ..Layer::new(LayerId(id), content) } });
+            let layer = Layer { parent, ..Layer::new(LayerId(id), content) };
+            entries.insert(at, Entry { name, layer, strokes: Strokes::default() });
         })?;
         self.next += 1;
         self.selected = Some(LayerId(id));
