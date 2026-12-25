@@ -1,13 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Abyssinian Systems
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The command set `tyrian` (`docs/commands/tyrian.md`). Every command names its layer by id, so a recipe
+//! The command set `tyrian` (`docs/commands/tyrian.md`). Every edit names its layer by id, so a recipe
 //! needs no selection.
 
 use crate::layers::Layers;
 use abyss_hadal_core::{AppCommands, Args, CommandSpec, Context, Effect, Kind, ParamKind, ParamSpec, Value};
+use abyss_hadal_port_image::{Channels, Colour, Depth, EncodeFormat, EncodeSpec, MAX_PIXELS};
+use abyss_hadal_port_image_host::ImageHost;
 use abyss_hadal_port_raster::{BlendMode, Content};
 use design_tokens::Rgba;
+use std::sync::Arc;
 
 fn edit(id: &'static str, title: &'static str, help: &'static str) -> CommandSpec {
     CommandSpec::new(id, title, Kind::Edit).needs_document().menu("Image").help(help)
@@ -37,7 +40,36 @@ fn change(ctx: &mut Context, f: impl FnOnce(&mut Layers) -> Result<(), String>) 
     refused.map_or(Ok(effect), Err)
 }
 
-pub fn register(r: &mut AppCommands<'_>) {
+/// A new document starts from a transparent sRGB image, so it opens, saves and recovers like a picture.
+fn new_canvas(ctx: &mut Context, a: &Args, images: Arc<ImageHost>) -> Result<Effect<Context>, String> {
+    let side = |name| u32::try_from(a.int(name)).map_err(|_| format!("the {name} is too large"));
+    let (width, height) = (side("width")?, side("height")?);
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(format!("{width} x {height} is too large: a canvas has at most {} megapixels", MAX_PIXELS / 1_000_000));
+    }
+    let depth = match a.int("depth") {
+        8 => Depth::U8,
+        16 => Depth::U16,
+        other => return Err(format!("a canvas has 8 or 16 bits per channel, not {other}")),
+    };
+    let colour = Colour { srgb_intent: Some(0), ..Colour::default() };
+    let spec = EncodeSpec { format: EncodeFormat::Png, width, height, depth, channels: Channels::Rgba, colour };
+    // The tiles come zeroed, which is transparent.
+    ctx.create(crate::ID, "Untitled", "png", move |path| images.write(path, spec, |_, _, _| Ok(())).map(drop))
+}
+
+pub fn register(r: &mut AppCommands<'_>, images: &Arc<ImageHost>) {
+    let images = images.clone();
+    let side = |name, help| ParamSpec::required(name, ParamKind::Int { min: Some(1), max: None }, help);
+    r.register(
+        CommandSpec::new("tyrian.new", "New canvas", Kind::App)
+            .menu("File")
+            .param(side("width", "Pixels across"))
+            .param(side("height", "Pixels down"))
+            .param(ParamSpec::optional("depth", ParamKind::Int { min: Some(8), max: Some(16) }, Value::Int(8), "Bits per channel: 8 or 16"))
+            .help("Starts a transparent sRGB document with one empty layer"),
+        move |ctx, a| new_canvas(ctx, a, images.clone()),
+    );
     r.register(edit("tyrian.add_layer", "Add layer", "Adds an empty layer").param(name()).param(above()), |ctx, a| {
         change(ctx, |l| l.add(Content::pixels([0, 0]), a.text("name"), a.int("above")).map(drop))
     });

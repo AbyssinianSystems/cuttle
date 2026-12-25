@@ -12,7 +12,7 @@
 
 use crate::layers::{BACKGROUND, Layers};
 use abyss_hadal_core::{Device, DeviceChoice, DocId, EngineDocs, EngineHealth, EngineState, PortEngine, Pyramid};
-use abyss_hadal_port_image::{Colour, Depth as FileDepth};
+use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec};
 use abyss_hadal_port_image_host::{ImageData, ImageHost};
 use abyss_hadal_port_raster::{
     ColorSpace, Content, Depth, DocSpec, Graph, GraphDelta, LayerId, Plane, RasterClient, RasterDoc, RasterPort, TILE, tile_grid,
@@ -36,6 +36,9 @@ const _: () = assert!(TILE == gpu_canvas::TILE && TILE == abyss_hadal_port_image
 /// Tiles rendered before they are converted for the canvas, so that a large document is not held
 /// twice at its full depth.
 const WAVE: usize = 64;
+
+/// What an export writes.
+pub const EXPORT_TYPE: &str = "png";
 
 /// How to start the raster adapter.
 #[derive(Clone)]
@@ -68,7 +71,11 @@ struct Held {
     /// after it was deleted, and for a new adapter.
     background: Vec<Arc<[u8]>>,
     spec: DocSpec,
+    /// The file's colour data behind `spec`, for exports.
+    colour: Colour,
     to_srgb: ToSrgb,
+    /// What the user should know about the file's colours, until they have been told.
+    notice: Option<String>,
     /// `None` until the running adapter has the document.
     doc: Option<RasterDoc>,
     /// Canvas tiles to render again.
@@ -150,16 +157,13 @@ impl RasterEngine {
     /// Reads a document's file. The engine gets it with the first [`RasterEngine::update`].
     fn read(&self, source: &Path) -> Result<Held, String> {
         let ImageData { info, tiles, colour, to_srgb, notice } = self.images.read(source)?;
-        if let Some(notice) = notice {
-            tracing::warn!("{}: {notice}", source.display());
-        }
         let depth = match info.depth {
             FileDepth::U8 => Depth::U8,
             FileDepth::U16 => Depth::U16,
             FileDepth::F32 => Depth::F32,
         };
-        let spec = DocSpec { width: info.width, height: info.height, depth, color_space: color_space(colour, depth) };
-        Ok(Held { background: tiles, spec, to_srgb, doc: None, stale: BTreeSet::new(), pixels: None })
+        let spec = DocSpec { width: info.width, height: info.height, depth, color_space: color_space(&colour, depth) };
+        Ok(Held { background: tiles, spec, colour, to_srgb, notice, doc: None, stale: BTreeSet::new(), pixels: None })
     }
 
     /// Brings the engine's copy of a document to `want`, and hands the canvas what changed.
@@ -244,11 +248,11 @@ impl PortEngine for RasterEngine {
                 tracing::warn!(doc = id.0, "the raster engine could not close a document: {e}");
             }
         }
-        let wanted: Vec<(DocId, PathBuf, Layers)> =
-            docs.iter().filter_map(|d| Some((d.id(), d.source().into(), d.state_as::<Layers>()?.clone()))).collect();
+        let wanted: Vec<(DocId, PathBuf, String, Layers)> =
+            docs.iter().filter_map(|d| Some((d.id(), d.source().into(), d.name().into(), d.state_as::<Layers>()?.clone()))).collect();
         // One document's trouble does not hold up the others.
         let mut first = Ok(());
-        for (id, source, layers) in wanted {
+        for (id, source, name, layers) in wanted {
             let new = !self.docs.contains_key(&id);
             let done = if new { self.read(&source).map(|held| drop(self.docs.insert(id, held))) } else { Ok(()) };
             let done = done.and_then(|()| self.update(docs, id, &layers));
@@ -259,19 +263,57 @@ impl PortEngine for RasterEngine {
                     docs.refuse(id);
                 }
                 first = first.and(Err(format!("{}: {e}", source.display())));
+            } else if let Some(notice) = self.docs.get_mut(&id).and_then(|held| held.notice.take()) {
+                docs.say(format!("Opened {name}. {notice}"));
             }
         }
         first
     }
 
-    fn export(&mut self, _doc: DocId, _path: &Path) -> Result<u64, String> {
-        Err("Tyrian cannot export yet".into())
+    /// Writes a PNG with the document's own depth and colour data. Nothing is converted.
+    fn export(&mut self, id: DocId, path: &Path) -> Result<u64, String> {
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXPORT_TYPE)) {
+            return Err(format!("{}: Tyrian exports PNG files, so the name has to end in .{EXPORT_TYPE}", path.display()));
+        }
+        let (Some(Running { rt, client }), Some(held)) = (&self.running, self.docs.get_mut(&id)) else {
+            return Err("the raster engine does not have this document".into());
+        };
+        let doc = held.doc.as_mut().ok_or("the raster engine does not have this document")?;
+        let depth = match held.spec.depth {
+            Depth::U8 => FileDepth::U8,
+            Depth::U16 => FileDepth::U16,
+            Depth::F32 => return Err("PNG holds 8 or 16 bits per channel, and this document has 32-bit float".into()),
+        };
+        let (width, height) = (held.spec.width, held.spec.height);
+        // A profile for greys does not fit a file with colours.
+        let grey = held.colour.icc.as_deref().is_some_and(is_grey_profile);
+        let channels = if grey { Channels::GrayAlpha } else { Channels::Rgba };
+        let spec = EncodeSpec { format: EncodeFormat::Png, width, height, depth, channels, colour: held.colour.clone() };
+        let all: Vec<_> = abyss_hadal_port_image::tiles(width, height).collect();
+        let mut waves = all.chunks(WAVE);
+        let mut ready = Vec::new().into_iter();
+        let written = self.images.write(path, spec, |tx, ty, out| {
+            if ready.len() == 0 {
+                let wave = waves.next().ok_or("more tiles were asked for than there are")?;
+                ready = block(rt, client.render(doc, 0, wave)).map_err(failed)?.into_iter();
+            }
+            let (at, tile) = ready.next().ok_or("the raster engine left out a tile")?;
+            debug_assert_eq!(at, (tx, ty));
+            if grey && !is_grey(&tile, depth) {
+                return Err("its colour profile is for greys only, and its layers have colours".into());
+            }
+            out.copy_from_slice(&tile);
+            Ok(())
+        });
+        written.map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// The image adapter's too: it decodes and encodes what this engine exports (hadal ADR-028).
     fn version(&mut self) -> Result<String, String> {
         self.drop_if_ended();
         self.running()?;
-        self.health().version.ok_or_else(|| "the raster adapter gave no version".into())
+        let raster = self.health().version.ok_or("the raster adapter gave no version")?;
+        Ok(format!("{raster}; {}", self.images.version()?))
     }
 
     fn has_devices(&self) -> bool {
@@ -326,15 +368,26 @@ fn ended(r: &Running) -> Option<String> {
 }
 
 /// `colour` is the one description the image host found usable, or none.
-fn color_space(colour: Colour, depth: Depth) -> ColorSpace {
+fn color_space(colour: &Colour, depth: Depth) -> ColorSpace {
     match colour {
-        Colour { cicp: Some(cicp), .. } => ColorSpace::Cicp(cicp),
-        Colour { icc: Some(icc), .. } => ColorSpace::Icc(icc),
+        Colour { cicp: Some(cicp), .. } => ColorSpace::Cicp(*cicp),
+        Colour { icc: Some(icc), .. } => ColorSpace::Icc(icc.clone()),
         Colour { srgb_intent: Some(_), .. } => ColorSpace::Srgb,
-        Colour { gama: Some(gama), chrm, .. } => ColorSpace::Gamma { gama, chrm },
+        Colour { gama: Some(gama), chrm, .. } => ColorSpace::Gamma { gama: *gama, chrm: *chrm },
         _ if depth == Depth::F32 => ColorSpace::LinearSrgb,
         _ => ColorSpace::Srgb,
     }
+}
+
+/// An ICC profile names the colours it describes at byte 16 of its header.
+fn is_grey_profile(icc: &[u8]) -> bool {
+    icc.get(16..20) == Some(b"GRAY")
+}
+
+/// Whether red, green and blue are the same in every pixel of a tile.
+fn is_grey(tile: &[u8], depth: FileDepth) -> bool {
+    let n = depth.sample_bytes();
+    tile.chunks_exact(4 * n).all(|px| px[..n] == px[n..2 * n] && px[..n] == px[2 * n..3 * n])
 }
 
 /// Fill colours as the document's own numbers. Only linear light is converted: in a document with
