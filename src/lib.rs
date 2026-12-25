@@ -5,7 +5,7 @@
 //!
 //! An image file opens as the bottom layer of a document. The document's state is its list of layers
 //! ([`Layers`]), which the `tyrian.*` commands edit. Pixels come from the raster port, out of process
-//! ([`RasterEngine`]); files are read through the image codec port.
+//! ([`RasterEngine`]); files are read and written through the image codec port.
 
 mod commands;
 mod engine;
@@ -26,15 +26,16 @@ pub const ID: &str = "tyrian";
 const FILE_TYPES: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "webp"];
 
 pub struct Tyrian {
+    images: Arc<ImageHost>,
     engine: Option<RasterEngine>,
 }
 
 impl Tyrian {
-    /// The raster engine starts with the first document, as `launch` says. `images` reads the files,
-    /// and can be the one the shell has.
+    /// The raster engine starts with the first document, as `launch` says. `images` reads and
+    /// writes the files, and can be the one the shell has.
     pub fn new(launch: EngineLaunch, images: Arc<ImageHost>) -> Tyrian {
         debug_assert_eq!(images.file_types(), FILE_TYPES);
-        Tyrian { engine: Some(RasterEngine::new(launch, images)) }
+        Tyrian { engine: Some(RasterEngine::new(launch, images.clone())), images }
     }
 }
 
@@ -44,11 +45,15 @@ impl App for Tyrian {
     }
 
     fn commands(&self, r: &mut AppCommands<'_>) {
-        commands::register(r);
+        commands::register(r, &self.images);
     }
 
     fn file_types(&self) -> &'static [&'static str] {
         FILE_TYPES
+    }
+
+    fn export_type(&self) -> Option<&'static str> {
+        Some(engine::EXPORT_TYPE)
     }
 
     fn new_doc(&self, _source: &Path) -> Box<dyn DocState> {

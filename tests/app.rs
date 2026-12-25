@@ -7,7 +7,7 @@
 use abyss_hadal_adapter_image::ImageEngine;
 use abyss_hadal_adapter_raster::RasterEngine as Adapter;
 use abyss_hadal_core::{Config, DeviceChoice, EngineHealth, EngineState, Invocation, Shell, Value};
-use abyss_hadal_port_image::ImagePort;
+use abyss_hadal_port_image::{Channels, Colour, Depth as FileDepth, EncodeFormat, EncodeSpec, ImagePort};
 use abyss_hadal_port_image_host::ImageHost;
 use abyss_hadal_port_raster::{BlendMode, ColorSpace, Depth, DocSpec, LayerId, Plane, RasterPort, Reply, Request, TILE};
 use abyss_hadal_port_raster_conformance::reference::{Tiles, composite, unpremultiply};
@@ -70,6 +70,10 @@ fn images() -> Arc<ImageHost> {
 }
 
 fn shell() -> (Shell, Arc<Watch>) {
+    shell_with(Config::default())
+}
+
+fn shell_with(config: Config) -> (Shell, Arc<Watch>) {
     let watch = Arc::new(Watch::default());
     let seen = watch.clone();
     let launch = EngineLaunch::Custom(Arc::new(move || {
@@ -79,7 +83,7 @@ fn shell() -> (Shell, Arc<Watch>) {
             Box::new(Watched(Adapter::new(false, fake_major), seen.clone())) as Box<dyn Handler<RasterPort>>
         }))
     }));
-    let (s, warning) = Shell::new(Config::default(), vec![Box::new(Tyrian::new(launch, images()))]);
+    let (s, warning) = Shell::new(config, vec![Box::new(Tyrian::new(launch, images()))]);
     assert_eq!(warning, None);
     (s, watch)
 }
@@ -126,6 +130,12 @@ fn shown(s: &Shell) -> Vec<[u8; 4]> {
 
 /// The canvas is what the reference makes of the document's layers, within one step of 255.
 fn check(s: &Shell, what: &str) {
+    let got: Vec<_> = shown(s).into_iter().map(|px| px.map(f64::from)).collect();
+    compare(s, what, &got, 255.0);
+}
+
+/// `got` holds the picture's pixels, with samples from 0 to `max`. Each may be one step off.
+fn compare(s: &Shell, what: &str, got: &[[f64; 4]], max: f64) {
     let spec = DocSpec { width: W, height: H, depth: Depth::U16, color_space: ColorSpace::Srgb };
     let mut tiles = Tiles::default();
     for ty in 0..H.div_ceil(TILE) {
@@ -139,12 +149,12 @@ fn check(s: &Shell, what: &str) {
     let graph = layers(s).graph();
     tiles.prune(&graph);
     let want = composite(&spec, &graph, &tiles);
-    for (i, got) in shown(s).into_iter().enumerate() {
+    for (i, got) in got.iter().enumerate() {
         let (x, y) = (i as u32 % W, i as u32 / W);
         let (c, a) = unpremultiply(want.pixel(x, y).unwrap());
-        let want = [c[0], c[1], c[2], a].map(|v| v * 255.0);
+        let want = [c[0], c[1], c[2], a].map(|v| v * max);
         // The colour of a pixel nobody sees is not checked.
-        let near = got.iter().zip(want).enumerate().all(|(c, (g, w))| (f64::from(*g) - w).abs() <= 1.0 || (c < 3 && a == 0.0));
+        let near = got.iter().zip(want).enumerate().all(|(c, (g, w))| (g - w).abs() <= 1.0 || (c < 3 && a == 0.0));
         assert!(near, "{what}: pixel {x},{y} is {got:?}, not {want:?}");
     }
 }
@@ -346,4 +356,136 @@ fn a_file_that_cannot_open_does_not_stay_open() {
     let e = s.run(&cmd("file.open", &[("path", text(picture(d.path()).to_str().unwrap()))])).unwrap_err().to_string();
     assert!(e.contains("no raster engine: no adapter here"), "{e}");
     assert!(s.docs().is_empty());
+}
+
+/// Runs the export and reads the file back.
+fn export(s: &mut Shell, path: &Path) -> abyss_hadal_port_image_host::ImageData {
+    let said = run(s, "file.export", &[("path", text(path.to_str().unwrap()))]);
+    assert!(said.starts_with("Exported "), "{said}");
+    images().read(path).unwrap()
+}
+
+/// Every sample of a 16-bit image.
+fn deep(image: &abyss_hadal_port_image_host::ImageData) -> Vec<[f64; 4]> {
+    let at = |x: u32, y: u32| ((y / TILE * W.div_ceil(TILE) + x / TILE) as usize, ((y % TILE * TILE + x % TILE) * 8) as usize);
+    let sample = |tile: &[u8], i: usize| f64::from(u16::from_ne_bytes([tile[i], tile[i + 1]]));
+    let pixel = |(tile, i): (usize, usize)| [0, 2, 4, 6].map(|c| sample(&image.tiles[tile], i + c));
+    (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).map(|(x, y)| pixel(at(x, y))).collect()
+}
+
+/// Writes the sample picture with colour data of its own.
+fn tagged(path: &Path, colour: Colour) {
+    let source = images().read(&picture(path.parent().unwrap())).unwrap();
+    let spec = EncodeSpec { format: EncodeFormat::Png, width: W, height: H, depth: FileDepth::U16, channels: Channels::Rgba, colour };
+    let mut tiles = source.tiles.iter();
+    let copy = |_, _, out: &mut [u8]| {
+        out.copy_from_slice(tiles.next().unwrap());
+        Ok(())
+    };
+    images().write(path, spec, copy).unwrap();
+}
+
+#[test]
+fn an_export_keeps_the_depth_the_colours_and_every_edit() {
+    let d = tempfile::tempdir().unwrap();
+    let (source, out) = (d.path().join("tagged.png"), d.path().join("new/out.png"));
+    let colour = Colour { gama: Some(80_000), ..Colour::default() };
+    tagged(&source, colour.clone());
+    let (mut s, _) = shell();
+    open(&mut s, &source);
+    let same = export(&mut s, &out);
+    assert_eq!((same.info.depth, &same.colour), (FileDepth::U16, &colour));
+    assert!(same.tiles == images().read(&source).unwrap().tiles, "without edits the pixels stay the same");
+    for edit in edits() {
+        s.run(&edit).unwrap();
+    }
+    let edited = export(&mut s, &out);
+    assert_eq!((edited.info.depth, &edited.colour), (FileDepth::U16, &colour));
+    compare(&s, "exported", &deep(&edited), 65535.0);
+    // The document is the same as before, and goes on.
+    run(&mut s, "history.undo", &[]);
+}
+
+#[test]
+fn an_export_that_would_lose_something_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("out.png");
+    let refused = |s: &mut Shell, to: &Path| s.run(&cmd("file.export", &[("path", text(to.to_str().unwrap()))])).unwrap_err().to_string();
+    let (mut s, _) = shell();
+    open(&mut s, &picture(d.path()));
+    let e = refused(&mut s, &d.path().join("out.jpg"));
+    assert!(e.contains("has to end in .png"), "{e}");
+
+    let float = d.path().join("float.tif");
+    let colour = Colour::default();
+    let spec = EncodeSpec { format: EncodeFormat::Tiff, width: 2, height: 2, depth: FileDepth::F32, channels: Channels::Rgba, colour };
+    images().write(&float, spec, |_, _, _| Ok(())).unwrap();
+    open(&mut s, &float);
+    let e = refused(&mut s, &out);
+    assert!(e.contains("32-bit float"), "{e}");
+
+    // A grey profile fits as long as the picture is grey.
+    let grey = d.path().join("grey.png");
+    let colour = Colour { icc: Some(moxcms::ColorProfile::new_gray_with_gamma(2.2).encode().unwrap()), ..Colour::default() };
+    let spec = EncodeSpec { format: EncodeFormat::Png, width: 2, height: 2, depth: FileDepth::U8, channels: Channels::Gray, colour };
+    images().write(&grey, spec, |_, _, _| Ok(())).unwrap();
+    open(&mut s, &grey);
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#404040"))]);
+    let back = export(&mut s, &out);
+    assert_eq!(
+        (back.info.channels, back.colour.icc.is_some(), &back.tiles[0][..4]),
+        (Channels::GrayAlpha, true, &[0x40, 0x40, 0x40, 255][..])
+    );
+    run(&mut s, "tyrian.add_fill_layer", &[("color", text("#404080"))]);
+    let before = std::fs::read(&out).unwrap();
+    let e = refused(&mut s, &out);
+    assert!(e.contains("for greys only"), "{e}");
+    assert_eq!(std::fs::read(&out).unwrap(), before, "the file that was there stays");
+}
+
+#[test]
+fn a_new_canvas_has_the_size_and_depth_asked_for() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = shell_with(Config { documents_dir: Some(d.path().join("state")), ..Config::default() });
+    let int = Value::Int;
+    for (args, why) in [
+        (vec![("width", int(0)), ("height", int(10))], "width"),
+        (vec![("width", int(100_000)), ("height", int(100_000))], "at most 134 megapixels"),
+        (vec![("width", int(5_000_000_000)), ("height", int(1))], "the width is too large"),
+        (vec![("width", int(10)), ("height", int(10)), ("depth", int(12))], "8 or 16 bits"),
+    ] {
+        let e = s.run(&cmd("tyrian.new", &args)).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+    assert!(s.docs().is_empty());
+
+    for (depth, want) in [(None, FileDepth::U8), (Some(16), FileDepth::U16)] {
+        let mut args = vec![("width", int(W.into())), ("height", int(H.into()))];
+        args.extend(depth.map(|d| ("depth", int(d))));
+        assert_eq!(run(&mut s, "tyrian.new", &args), "Created Untitled");
+        assert_eq!((s.active_doc().unwrap().app(), ids(&s)), ("tyrian", vec![1]));
+        assert!(shown(&s).iter().all(|px| px[3] == 0));
+        run(&mut s, "tyrian.add_fill_layer", &[("color", text("#3080C0"))]);
+        assert!(shown(&s).iter().all(|px| *px == [0x30, 0x80, 0xC0, 255]));
+        let out = export(&mut s, &d.path().join("out.png"));
+        assert_eq!((out.info.width, out.info.height, out.info.depth, out.colour.srgb_intent), (W, H, want, Some(0)));
+    }
+}
+
+#[test]
+fn colour_data_that_cannot_be_used_is_said_once() {
+    let d = tempfile::tempdir().unwrap();
+    let source = d.path().join("broken.png");
+    tagged(&source, Colour { gama: Some(1), ..Colour::default() });
+    let (mut s, _) = shell();
+    let said = run(&mut s, "file.open", &[("path", text(source.to_str().unwrap()))]);
+    assert!(said.starts_with("Opened broken.png. Its gamma tag cannot be used"), "{said}");
+    assert_eq!(run(&mut s, "tyrian.add_layer", &[]), "Add layer");
+}
+
+#[test]
+fn the_version_names_both_engines() {
+    let (s, _) = shell();
+    let version = s.engine_versions().remove(0).1.unwrap();
+    assert!(version.contains("raster") && version.contains("image"), "{version}");
 }
